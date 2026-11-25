@@ -1,0 +1,8 @@
+[package]
+name = "replicaweir"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "A local primary/standby database replication service"
+
+[dependencies]
