@@ -18,6 +18,12 @@ impl<'a> Args<'a> {
         self.0.next().map(String::as_str)
     }
 
+    /// Drain and return every remaining argument. Used by commands that parse
+    /// a flexible mix of positional values, `--flag` options and mutations.
+    pub fn rest(&mut self) -> Vec<&'a str> {
+        self.0.by_ref().map(String::as_str).collect()
+    }
+
     pub fn take(&mut self, name: &str) -> Result<&'a str> {
         self.optional()
             .ok_or_else(|| Error::Invalid(format!("missing {name}")))

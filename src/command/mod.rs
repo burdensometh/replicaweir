@@ -10,7 +10,11 @@ use replicaweir::{
     fault::Stage,
     inspect,
     model::{Mutation, TimelineId},
-    primary::Primary,
+    primary::{
+        Primary,
+        ack::Ack,
+        commit::{AckMode, CommitState, RequestId},
+    },
     seed,
     standby::Standby,
     timeline::{self, FollowerId, Handoff},
@@ -30,6 +34,16 @@ const HELP: &str = "ReplicaWeir v1 local database replication
   serve-primary ROOT ADDRESS [drop-ack-reply-once]
   serve-standby ROOT ADDRESS
   commit ADDRESS (put KEY_HEX VALUE_HEX | delete KEY_HEX)...
+  commit ADDRESS --request-id ID --require N [--mode durable|applied] [--wait] [--timeout-ms MS] [--poll-ms MS] (put ... | delete ...)...
+  durable-commit ADDRESS REQUEST_ID [REQUIRED] [MODE] (put KEY_HEX VALUE_HEX | delete KEY_HEX)... [--wait] [--timeout-ms MS] [--poll-ms MS]
+    (aliases: commit-durable, quorum-commit, commit-quorum, durable-write, reliable-commit)
+  commit-status ADDRESS REQUEST_ID
+    (aliases: commit-query, commit-result, durable-status, durable-query, quorum-status, commit-state, pending-commit)
+  commit-list ADDRESS
+    (aliases: commit-states, list-commits, pending-commits)
+  commit-wait ADDRESS REQUEST_ID [TIMEOUT_MS] [POLL_MS]
+    (aliases: wait-commit, wait-durable, commit-await)
+  record-ack ADDRESS FOLLOWER DURABLE_TIMELINE DURABLE_LSN DURABLE_CHAIN APPLIED_TIMELINE APPLIED_LSN APPLIED_CHAIN
   primary-status ADDRESS
   standby-status ADDRESS
   source-ack ADDRESS FOLLOWER
@@ -99,20 +113,81 @@ pub fn dispatch(values: &[String]) -> Result<()> {
         }
         "commit" => {
             let client = args.client()?;
-            let mut operations = Vec::new();
-            while let Some(operation) = args.optional() {
-                if operations.len() == replicaweir::model::MAX_OPS {
-                    return Err(Error::Invalid("too many operations".into()));
+            let tail = parse_durable_tail(&args.rest())?;
+            args.finish()?;
+            if tail.durable_requested() {
+                run_durable_commit(client, &tail)?
+            } else {
+                if tail.operations.is_empty() {
+                    return Err(Error::Invalid(
+                        "commit requires at least one put or delete operation".into(),
+                    ));
                 }
-                let key = codec::unhex(args.take("hex key")?)?;
-                let mutation = match operation {
-                    "put" => Mutation::Put(key, codec::unhex(args.take("hex value")?)?),
-                    "delete" => Mutation::Delete(key),
-                    _ => return Err(Error::Invalid(format!("unknown operation {operation}"))),
-                };
-                operations.push(mutation);
+                batch(&client.commit(&tail.operations)?)
             }
-            batch(&client.commit(&operations)?)
+        }
+        "durable-commit" | "commit-durable" | "quorum-commit" | "commit-quorum"
+        | "durable-write" | "reliable-commit" | "commit-reliable" => {
+            let client = args.client()?;
+            let tail = parse_durable_tail(&args.rest())?;
+            args.finish()?;
+            run_durable_commit(client, &tail)?
+        }
+        "commit-status"
+        | "commit-query"
+        | "commit-result"
+        | "commit-receipt"
+        | "durable-status"
+        | "durable-query"
+        | "durable-commit-status"
+        | "quorum-status"
+        | "quorum-query"
+        | "commit-state"
+        | "pending-commit" => {
+            let client = args.client()?;
+            let id = RequestId::new(parse_request_id_tail(&args.rest())?)?;
+            args.finish()?;
+            commit_status(&client.commit_status(&id)?)
+        }
+        "commit-list" | "commit-states" | "list-commits" | "pending-commits" => {
+            let client = args.client()?;
+            args.finish()?;
+            let statuses = client.commit_list()?;
+            if statuses.is_empty() {
+                "count=0".to_string()
+            } else {
+                let lines = statuses
+                    .iter()
+                    .map(commit_status)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("count={}\n{lines}", statuses.len())
+            }
+        }
+        "commit-wait" | "wait-commit" | "wait-durable" | "durable-wait" | "commit-await" => {
+            let client = args.client()?;
+            let wait = parse_wait_tail(&args.rest())?;
+            args.finish()?;
+            let id = RequestId::new(&wait.id)?;
+            let status = client.wait_commit(
+                &id,
+                Duration::from_millis(wait.timeout_ms),
+                Duration::from_millis(wait.poll_ms),
+            )?;
+            commit_status(&status)
+        }
+        "record-ack" | "send-ack" | "ack-send" => {
+            let client = args.client()?;
+            let follower = FollowerId::new(args.take("follower")?)?;
+            let durable = args.point()?;
+            let applied = args.point()?;
+            args.finish()?;
+            let record = Ack {
+                follower,
+                durable,
+                applied,
+            };
+            ack(&client.acknowledge(&record)?)
         }
         "primary-status" => {
             let client = args.client()?;
@@ -429,4 +504,309 @@ fn archive_kind(kind: &str) -> Result<inspect::ArchiveKind> {
             "archive kind must be primary or standby".into(),
         )),
     }
+}
+
+/// Parsed tail of a commit command, accepting both the house-style positional
+/// grammar (`ID REQUIRED MODE put ...`) and `--flag value` options in any
+/// order.
+#[derive(Debug)]
+struct DurableTail {
+    request_id: Option<String>,
+    required: Option<usize>,
+    mode: Option<AckMode>,
+    mode_explicit: bool,
+    wait: bool,
+    timeout_ms: u64,
+    poll_ms: u64,
+    operations: Vec<Mutation>,
+}
+
+impl DurableTail {
+    /// The plain async `commit` grammar carries no durable options at all.
+    fn durable_requested(&self) -> bool {
+        self.request_id.is_some() || self.required.is_some() || self.mode_explicit || self.wait
+    }
+}
+
+impl Default for DurableTail {
+    fn default() -> Self {
+        Self {
+            request_id: None,
+            required: None,
+            mode: None,
+            mode_explicit: false,
+            wait: false,
+            timeout_ms: 10_000,
+            poll_ms: 50,
+            operations: Vec::new(),
+        }
+    }
+}
+
+fn parse_durable_tail(tokens: &[&str]) -> Result<DurableTail> {
+    let mut tail = DurableTail::default();
+    let mut header: Vec<&str> = Vec::new();
+    let mut in_operations = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        if let Some((flag, value)) = token.split_once('=') {
+            i += 1;
+            apply_durable_flag(flag, Some(value), &mut tail)?;
+            continue;
+        }
+        match token {
+            "--wait" | "-w" | "--wait-quorum" | "--synchronous" => {
+                tail.wait = true;
+                i += 1;
+            }
+            "--request-id" | "--request" | "--id" | "--commit-id" | "--required" | "--require"
+            | "--acks" | "--ack-count" | "--quorum" | "--count" | "--need" | "-n" | "--mode"
+            | "-m" | "--timeout-ms" | "--timeout" | "-t" | "--poll-ms" | "--poll"
+            | "--interval-ms" => {
+                let raw = tokens
+                    .get(i + 1)
+                    .ok_or_else(|| Error::Invalid(format!("missing value for option {token}")))?;
+                i += 2;
+                apply_durable_flag(token, Some(raw), &mut tail)?;
+            }
+            "put" | "delete" => {
+                in_operations = true;
+                if tail.operations.len() >= replicaweir::model::MAX_OPS {
+                    return Err(Error::Invalid("too many operations".into()));
+                }
+                if token == "put" {
+                    let key = codec::unhex(
+                        tokens
+                            .get(i + 1)
+                            .ok_or_else(|| Error::Invalid("missing hex key for put".into()))?,
+                    )?;
+                    let value = codec::unhex(
+                        tokens
+                            .get(i + 2)
+                            .ok_or_else(|| Error::Invalid("missing hex value for put".into()))?,
+                    )?;
+                    tail.operations.push(Mutation::Put(key, value));
+                    i += 3;
+                } else {
+                    let key = codec::unhex(
+                        tokens
+                            .get(i + 1)
+                            .ok_or_else(|| Error::Invalid("missing hex key for delete".into()))?,
+                    )?;
+                    tail.operations.push(Mutation::Delete(key));
+                    i += 2;
+                }
+            }
+            other => {
+                if in_operations {
+                    return Err(Error::Invalid(format!(
+                        "unexpected argument {other:?} while parsing mutations"
+                    )));
+                }
+                header.push(other);
+                i += 1;
+            }
+        }
+    }
+
+    // Positional header before the first mutation keyword. The first bare
+    // token is the request id; the remaining tokens are classified by shape
+    // (a decimal count vs. a mode word), so `ID 2 durable` and `ID durable 2`
+    // both parse.
+    let mut positional = header.into_iter();
+    if tail.request_id.is_none() {
+        if let Some(value) = positional.next() {
+            tail.request_id = Some(value.to_string());
+        }
+    }
+    for value in positional {
+        if tail.required.is_none() && codec::number::<usize>(value, "required").is_ok() {
+            tail.required = Some(parse_cli_number(value, "required acknowledgements")?);
+        } else if tail.mode.is_none() {
+            tail.mode = Some(AckMode::parse(value)?);
+            tail.mode_explicit = true;
+        } else {
+            return Err(Error::Invalid(
+                "unexpected extra positional arguments; usage: DURABLE-COMMIT ID [REQUIRED] [MODE] (put|delete)...".into(),
+            ));
+        }
+    }
+    if tail.mode.is_none() {
+        tail.mode = Some(AckMode::Durable);
+    }
+    Ok(tail)
+}
+
+fn apply_durable_flag(flag: &str, value: Option<&str>, tail: &mut DurableTail) -> Result<()> {
+    let value = value.ok_or_else(|| Error::Invalid(format!("option {flag} requires a value")))?;
+    match flag {
+        "--wait" | "-w" | "--wait-quorum" | "--synchronous" => tail.wait = true,
+        "--request-id" | "--request" | "--id" | "--commit-id" => {
+            tail.request_id = Some(value.to_string());
+        }
+        "--required" | "--require" | "--acks" | "--ack-count" | "--quorum" | "--count"
+        | "--need" | "-n" => {
+            tail.required = Some(parse_cli_number(value, "required acknowledgements")?);
+        }
+        "--mode" | "-m" => {
+            tail.mode = Some(AckMode::parse(value)?);
+            tail.mode_explicit = true;
+        }
+        "--timeout-ms" | "--timeout" | "-t" => {
+            tail.timeout_ms = parse_cli_number(value, "timeout milliseconds")?;
+        }
+        "--poll-ms" | "--poll" | "--interval-ms" => {
+            tail.poll_ms = parse_cli_number(value, "poll interval milliseconds")?;
+        }
+        _ => return Err(Error::Invalid(format!("unknown option {flag:?}"))),
+    }
+    Ok(())
+}
+
+fn parse_request_id_tail(tokens: &[&str]) -> Result<String> {
+    let mut positional = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        if let Some((flag, value)) = token.split_once('=') {
+            if matches!(flag, "--request-id" | "--request" | "--id" | "--commit-id") {
+                return Ok(value.to_string());
+            }
+            return Err(Error::Invalid(format!("unknown option {flag:?}")));
+        }
+        match token {
+            "--request-id" | "--request" | "--id" | "--commit-id" => {
+                let value = tokens
+                    .get(i + 1)
+                    .ok_or_else(|| Error::Invalid(format!("missing value for option {token}")))?;
+                return Ok(value.to_string());
+            }
+            other if !other.starts_with('-') => {
+                if positional.is_some() {
+                    return Err(Error::Invalid(
+                        "commit status takes exactly one request id".into(),
+                    ));
+                }
+                positional = Some(other.to_string());
+                i += 1;
+            }
+            other => return Err(Error::Invalid(format!("unexpected argument {other:?}"))),
+        }
+    }
+    positional.ok_or_else(|| Error::Invalid("missing commit request id".into()))
+}
+
+#[derive(Debug)]
+struct WaitTail {
+    id: String,
+    timeout_ms: u64,
+    poll_ms: u64,
+}
+
+fn parse_wait_tail(tokens: &[&str]) -> Result<WaitTail> {
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut id_flag = None;
+    let mut timeout = None;
+    let mut poll = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        if let Some((flag, value)) = token.split_once('=') {
+            match flag {
+                "--timeout-ms" | "--timeout" | "-t" => {
+                    timeout = Some(parse_cli_number(value, "timeout milliseconds")?);
+                }
+                "--poll-ms" | "--poll" | "--interval-ms" => {
+                    poll = Some(parse_cli_number(value, "poll interval milliseconds")?);
+                }
+                "--request-id" | "--request" | "--id" => id_flag = Some(value.to_string()),
+                _ => return Err(Error::Invalid(format!("unknown option {flag:?}"))),
+            }
+            i += 1;
+            continue;
+        }
+        match token {
+            "--timeout-ms" | "--timeout" | "-t" => {
+                let value = tokens
+                    .get(i + 1)
+                    .ok_or_else(|| Error::Invalid("missing timeout value".into()))?;
+                timeout = Some(parse_cli_number(value, "timeout milliseconds")?);
+                i += 2;
+            }
+            "--poll-ms" | "--poll" | "--interval-ms" => {
+                let value = tokens
+                    .get(i + 1)
+                    .ok_or_else(|| Error::Invalid("missing poll interval value".into()))?;
+                poll = Some(parse_cli_number(value, "poll interval milliseconds")?);
+                i += 2;
+            }
+            "--request-id" | "--request" | "--id" => {
+                let value = tokens
+                    .get(i + 1)
+                    .ok_or_else(|| Error::Invalid("missing request id value".into()))?;
+                id_flag = Some(value.to_string());
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                positionals.push(other);
+                i += 1;
+            }
+            other => return Err(Error::Invalid(format!("unexpected argument {other:?}"))),
+        }
+    }
+    let id = id_flag
+        .or_else(|| positionals.first().map(|value| (*value).to_string()))
+        .ok_or_else(|| Error::Invalid("missing commit request id".into()))?;
+    let timeout_ms = match timeout {
+        Some(value) => value,
+        None => match positionals.get(1) {
+            Some(value) => parse_cli_number(value, "timeout milliseconds")?,
+            None => 30_000,
+        },
+    };
+    let poll_ms = match poll {
+        Some(value) => value,
+        None => match positionals.get(2) {
+            Some(value) => parse_cli_number(value, "poll interval milliseconds")?,
+            None => 50,
+        },
+    };
+    Ok(WaitTail {
+        id,
+        timeout_ms,
+        poll_ms,
+    })
+}
+
+fn parse_cli_number<T: std::str::FromStr>(text: &str, name: &str) -> Result<T> {
+    codec::number(text, name).map_err(|error| Error::Invalid(error.to_string()))
+}
+
+fn run_durable_commit(client: Client, tail: &DurableTail) -> Result<String> {
+    let id_text = tail
+        .request_id
+        .as_deref()
+        .ok_or_else(|| Error::Invalid("durable commit requires a request id".into()))?;
+    let id = RequestId::new(id_text)?;
+    let required = tail.required.unwrap_or(1);
+    let mode = tail.mode.unwrap_or(AckMode::Durable);
+    let outcome = client.commit_durable(&id, required, mode, &tail.operations)?;
+    let header = format!(
+        "{} replayed={}",
+        commit_status(&outcome.status),
+        u8::from(outcome.replayed)
+    );
+    let mut output = format!("{header}\n{}", batch(&outcome.batch));
+    if tail.wait {
+        let deadline = std::time::Instant::now() + Duration::from_millis(tail.timeout_ms);
+        let mut status = outcome.status.clone();
+        while status.state != CommitState::Satisfied && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(tail.poll_ms.max(1)));
+            status = client.commit_status(&id)?;
+        }
+        output.push('\n');
+        output.push_str(&commit_status(&status));
+    }
+    Ok(output)
 }

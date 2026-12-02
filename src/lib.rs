@@ -10,6 +10,22 @@ pub mod disk;
 pub mod fault;
 pub mod model;
 
+/// Durable quorum commits: idempotent request tickets, distinct-follower
+/// acknowledgement counting and queryable satisfaction state.
+pub mod durable {
+    pub use crate::primary::commit::{
+        AckMode, CommitBook, CommitOutcome, CommitRequirement, CommitState, CommitStatus,
+        DurableCommit, MAX_REQUIRED_ACKS, RequestId, decode_status_list, encode_status_list,
+        operations_digest,
+    };
+}
+
+pub use primary::commit::{
+    AckMode as DurableAckMode, CommitOutcome as DurableCommitOutcome,
+    CommitStatus as DurableCommitStatus, DurableCommit as DurableCommitRequest,
+    RequestId as CommitRequestId,
+};
+
 use std::{fmt, io};
 
 pub type Result<T> = std::result::Result<T, Error>;

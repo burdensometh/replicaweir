@@ -7,7 +7,13 @@ use crate::{
     Error, Result, codec,
     inspect::{Page, PageRequest, Query, ReadResult},
     model::{Batch, Lsn, MAX_BATCH_BYTES, Mutation, Point},
-    primary::{PrimaryStatus, ack::Ack},
+    primary::{
+        PrimaryStatus,
+        ack::Ack,
+        commit::{
+            AckMode, CommitOutcome, CommitState, CommitStatus, RequestId, decode_status_list,
+        },
+    },
     seed,
     standby::Progress,
     timeline::{FollowerId, Handoff},
@@ -15,6 +21,7 @@ use crate::{
 use std::{
     net::{SocketAddr, TcpStream},
     path::Path,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -68,6 +75,121 @@ impl Client {
             ));
         }
         Ok(batch)
+    }
+
+    /// Idempotent durable/quorum commit.
+    ///
+    /// The first call for `id` executes the write set and persists the
+    /// requirement; every later call with the same id and the same operations
+    /// returns the original batch (with `CommitOutcome::replayed == true`)
+    /// without appending another batch. The returned status is the current
+    /// distinct-follower satisfaction state; a fresh commit is normally
+    /// `Pending` until managed replicas acknowledge the exact point.
+    pub fn commit_durable(
+        self,
+        id: &RequestId,
+        required: usize,
+        mode: AckMode,
+        operations: &[Mutation],
+    ) -> Result<CommitOutcome> {
+        crate::model::validate_batch(operations)?;
+        if !(1..=crate::primary::commit::MAX_REQUIRED_ACKS).contains(&required) {
+            return Err(Error::Invalid(format!(
+                "required acknowledgements must be in 1..={}",
+                crate::primary::commit::MAX_REQUIRED_ACKS
+            )));
+        }
+        let details = types::encode_commit_request_details(id, required, mode, operations);
+        let mut stream = self.start("commit-durable", &details)?;
+        let reply = wire::reply(&mut stream)?;
+        if reply.kind != "commit-result" || reply.parts != 2 {
+            return Err(Error::Corrupt(format!(
+                "expected a two-frame commit-result reply, got {} with {} frames",
+                reply.kind, reply.parts
+            )));
+        }
+        let (status, replayed) =
+            CommitStatus::decode_result(&wire::receive(&mut stream, codec::MAX_FRAME)?)?;
+        let batch = Batch::decode(&wire::receive(&mut stream, MAX_BATCH_BYTES)?)?;
+        if status.request != *id {
+            return Err(Error::Corrupt(
+                "commit result names a different request id".into(),
+            ));
+        }
+        if batch.point != status.point {
+            return Err(Error::Corrupt(
+                "commit result status point disagrees with its batch".into(),
+            ));
+        }
+        if batch.operations != operations {
+            return Err(Error::Corrupt(
+                "commit reply does not describe submitted operations".into(),
+            ));
+        }
+        Ok(CommitOutcome {
+            batch,
+            status,
+            replayed,
+        })
+    }
+
+    /// Wording aliases for [`Client::commit_durable`].
+    pub fn durable_commit(
+        self,
+        id: &RequestId,
+        required: usize,
+        mode: AckMode,
+        operations: &[Mutation],
+    ) -> Result<CommitOutcome> {
+        self.commit_durable(id, required, mode, operations)
+    }
+
+    pub fn commit_quorum(
+        self,
+        id: &RequestId,
+        required: usize,
+        mode: AckMode,
+        operations: &[Mutation],
+    ) -> Result<CommitOutcome> {
+        self.commit_durable(id, required, mode, operations)
+    }
+
+    /// Query the persisted satisfaction state of a commit request.
+    pub fn commit_status(self, id: &RequestId) -> Result<CommitStatus> {
+        CommitStatus::decode(&self.request(
+            "commit-status",
+            &format!("{id}\n"),
+            "commit-status",
+            codec::MAX_FRAME,
+        )?)
+    }
+
+    /// Alias for [`Client::commit_status`].
+    pub fn commit_query(self, id: &RequestId) -> Result<CommitStatus> {
+        self.commit_status(id)
+    }
+
+    /// List every persisted commit request with its current state.
+    pub fn commit_list(self) -> Result<Vec<CommitStatus>> {
+        decode_status_list(&self.request("commit-list", "", "commit-list", codec::MAX_FRAME)?)
+    }
+
+    /// Poll a commit request until it is satisfied or `timeout` elapses. The
+    /// last observed status is returned in both cases (its `state` tells which
+    /// outcome occurred).
+    pub fn wait_commit(
+        self,
+        id: &RequestId,
+        timeout: Duration,
+        poll: Duration,
+    ) -> Result<CommitStatus> {
+        let started = Instant::now();
+        let mut status = self.commit_status(id)?;
+        while status.state != CommitState::Satisfied && started.elapsed() < timeout {
+            std::thread::sleep(poll.max(Duration::from_millis(1)));
+            status = self.commit_status(id)?;
+        }
+        Ok(status)
     }
 
     pub fn point(self, lsn: Lsn) -> Result<Point> {

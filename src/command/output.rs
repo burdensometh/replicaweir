@@ -2,7 +2,7 @@ use replicaweir::{
     codec,
     inspect::ReadResult,
     model::Batch,
-    primary::{PrimaryStatus, ack::Ack},
+    primary::{PrimaryStatus, ack::Ack, commit::CommitStatus},
     standby::Progress,
     timeline::{Handoff, Role},
     transport::SyncReport,
@@ -48,6 +48,30 @@ pub fn ack(status: &Ack) -> String {
     format!(
         "follower={} durable={} applied={}",
         status.follower, status.durable, status.applied
+    )
+}
+
+pub fn commit_status(status: &CommitStatus) -> String {
+    let followers = if status.followers.is_empty() {
+        "-".to_string()
+    } else {
+        status
+            .followers
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "request={} point={} required={} mode={} confirmed={} state={} satisfied={} followers={}",
+        status.request,
+        status.point,
+        status.required,
+        status.mode,
+        status.confirmed,
+        status.state,
+        u8::from(status.satisfied()),
+        followers
     )
 }
 

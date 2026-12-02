@@ -2,6 +2,7 @@ use crate::{
     Error, Result,
     codec::{self, Lines, MAX_FRAME},
     model::{Mutation, Point, TimelineId},
+    primary::commit::{AckMode, RequestId},
     timeline::FollowerId,
 };
 use std::{
@@ -152,6 +153,14 @@ pub enum Request {
         max_apply: usize,
     },
     ReplicaApply(usize),
+    CommitDurable {
+        id: RequestId,
+        required: usize,
+        mode: AckMode,
+        operations: Vec<Mutation>,
+    },
+    CommitStatus(RequestId),
+    CommitList,
 }
 
 pub fn read_request(input: &mut impl Read) -> Result<Request> {
@@ -227,6 +236,27 @@ pub fn read_request(input: &mut impl Read) -> Result<Request> {
             }
         }
         "apply" => Request::ReplicaApply(codec::number(lines.take()?, "apply limit")?),
+        "commit-durable" => {
+            let id = RequestId::new(lines.take()?)?;
+            let [required, mode] = lines.row()?;
+            let required = codec::number::<usize>(required, "required acknowledgements")?;
+            let mode = AckMode::parse(mode)?;
+            let count: usize = codec::number(lines.take()?, "operation count")?;
+            if !(1..=crate::model::MAX_OPS).contains(&count) {
+                return Err(Error::Invalid("invalid commit operation count".into()));
+            }
+            let operations = (0..count)
+                .map(|_| Mutation::decode(lines.take()?))
+                .collect::<Result<Vec<_>>>()?;
+            Request::CommitDurable {
+                id,
+                required,
+                mode,
+                operations,
+            }
+        }
+        "commit-status" => Request::CommitStatus(RequestId::new(lines.take()?)?),
+        "commit-list" => Request::CommitList,
         command => return Err(Error::Invalid(format!("unknown request {command:?}"))),
     };
     lines.finish()?;

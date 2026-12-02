@@ -114,4 +114,19 @@ impl AckBook {
     pub fn get(&self, follower: &FollowerId) -> Option<&Ack> {
         self.records.get(follower)
     }
+
+    /// Every known cumulative receipt keyed by its distinct follower id.
+    /// Iterating this map is what makes duplicate connections from one
+    /// follower count as a single confirmation.
+    pub fn iter(&self) -> impl Iterator<Item = (&FollowerId, &Ack)> {
+        self.records.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
 }

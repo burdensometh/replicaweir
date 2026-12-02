@@ -2,7 +2,10 @@ use crate::{
     Error, Result,
     codec::{self, Lines},
     model::{self, Lsn, Point},
-    primary::PrimaryStatus,
+    primary::{
+        PrimaryStatus,
+        commit::{AckMode, RequestId},
+    },
     standby::Progress,
     timeline::{FollowerId, Lineage, Role},
 };
@@ -177,5 +180,18 @@ pub fn encode_batch_operations(operations: &[model::Mutation]) -> String {
             .iter()
             .map(model::Mutation::encode)
             .collect::<String>()
+    )
+}
+
+pub fn encode_commit_request_details(
+    id: &RequestId,
+    required: usize,
+    mode: AckMode,
+    operations: &[model::Mutation],
+) -> String {
+    format!(
+        "{id}\n{required}\t{}\n{}",
+        mode.as_str(),
+        encode_batch_operations(operations)
     )
 }

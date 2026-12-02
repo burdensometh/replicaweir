@@ -62,7 +62,10 @@ impl Source {
         }
         let is_write = matches!(
             request,
-            Request::Commit(_) | Request::Ack(_) | Request::Fence(_)
+            Request::Commit(_)
+                | Request::CommitDurable { .. }
+                | Request::Ack(_)
+                | Request::Fence(_)
         );
         let result = self.execute(request);
         if is_write && matches!(result, Err(Error::Io(_))) {
@@ -80,6 +83,30 @@ impl Source {
             Request::Commit(operations) => {
                 Response::single("batch", self.primary.commit(operations)?.encode())
             }
+            Request::CommitDurable {
+                id,
+                required,
+                mode,
+                operations,
+            } => {
+                let request = crate::primary::commit::DurableCommit {
+                    id,
+                    required,
+                    mode,
+                    operations,
+                    committed_ms: None,
+                };
+                let outcome = self.primary.commit_durable(request)?;
+                let header = outcome.status.encode_result(outcome.replayed);
+                Response::Records("commit-result", vec![header, outcome.batch.encode()])
+            }
+            Request::CommitStatus(id) => {
+                Response::single("commit-status", self.primary.commit_status(&id)?.encode())
+            }
+            Request::CommitList => Response::single(
+                "commit-list",
+                crate::primary::commit::encode_status_list(&self.primary.commit_statuses()),
+            ),
             Request::Point(lsn) => {
                 Response::single("point", types::encode_point(self.primary.point(lsn)?))
             }

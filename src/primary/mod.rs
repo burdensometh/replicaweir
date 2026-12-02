@@ -1,4 +1,5 @@
 pub mod ack;
+pub mod commit;
 pub mod journal;
 
 use crate::{
@@ -8,6 +9,10 @@ use crate::{
     timeline::{FollowerId, Handoff, Lineage},
 };
 use ack::{Ack, AckBook};
+use commit::{
+    AckMode, CommitBook, CommitOutcome, CommitRequirement, CommitState, CommitStatus,
+    DurableCommit, RequestId, operations_digest,
+};
 use journal::Journal;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +22,7 @@ pub struct Primary {
     log: Journal,
     current: Snapshot,
     acks: AckBook,
+    requests: CommitBook,
     fence: Option<Handoff>,
     _lock: disk::WriterLock,
 }
@@ -45,6 +51,7 @@ impl Primary {
             disk::publish(&stage.join("timeline.v1"), &lineage.encode())?;
             Journal::create(&stage.join("wal"))?;
             AckBook::create(&stage.join("acks"))?;
+            CommitBook::create(&stage.join("commits"))?;
             seed::write(&stage.join("base"), snapshot, seed::DEFAULT_CHUNK_ROWS)?;
             Ok(())
         })
@@ -76,6 +83,7 @@ impl Primary {
         let log = Journal::open(&root.join("wal"), &base.point)?;
         let current = log.replay(base, log.head().lsn)?;
         let acks = AckBook::open(&root.join("acks"), |point| log.verify(point))?;
+        let requests = CommitBook::open(&root.join("commits"), |point| log.verify(point))?;
         let fence = disk::read_optional(&root.join("fence.v1"), 2048)?
             .as_deref()
             .map(Handoff::decode)
@@ -101,6 +109,7 @@ impl Primary {
             log,
             current,
             acks,
+            requests,
             fence,
             _lock: lock,
         })
@@ -165,6 +174,119 @@ impl Primary {
 
     pub fn ack(&self, follower: &FollowerId) -> Option<&Ack> {
         self.acks.get(follower)
+    }
+
+    /// Commit a write set under an idempotent request id and a quorum
+    /// requirement.
+    ///
+    /// The batch is always appended to the durable local WAL first. A new
+    /// request then gets a persisted [`CommitRequirement`] and its current
+    /// satisfaction is derived from distinct follower receipts. Retrying the
+    /// same request id with the same write set returns the original batch and
+    /// current state without executing the write set again; a reused id with a
+    /// different write set is rejected.
+    pub fn commit_durable(&mut self, request: DurableCommit) -> Result<CommitOutcome> {
+        request.validate()?;
+        if let Some(existing) = self.requests.get(&request.id).cloned() {
+            if existing.ops_digest != operations_digest(&request.operations) {
+                return Err(Error::Conflict(format!(
+                    "commit request {} was already committed with a different write set",
+                    request.id
+                )));
+            }
+            let batch = self.log.read(existing.point.lsn)?;
+            if batch.point != existing.point {
+                return Err(Error::Corrupt(format!(
+                    "commit request {} points at a changed batch identity",
+                    request.id
+                )));
+            }
+            let status = self.evaluate_commit(&existing);
+            return Ok(CommitOutcome {
+                batch,
+                status,
+                replayed: true,
+            });
+        }
+        let committed_ms = request.committed_ms.unwrap_or_else(model::epoch_ms);
+        let ops_digest = operations_digest(&request.operations);
+        // commit_at enforces the permanent handoff fence for new writes.
+        let batch = self.commit_at(committed_ms, request.operations)?;
+        let requirement = CommitRequirement {
+            request: request.id.clone(),
+            point: batch.point.clone(),
+            required: request.required,
+            mode: request.mode,
+            created_ms: committed_ms,
+            ops_digest,
+        };
+        self.requests.persist(requirement.clone())?;
+        let status = self.evaluate_commit(&requirement);
+        Ok(CommitOutcome {
+            batch,
+            status,
+            replayed: false,
+        })
+    }
+
+    /// Alias for [`Primary::commit_durable`] using request-oriented wording.
+    pub fn commit_request(&mut self, request: DurableCommit) -> Result<CommitOutcome> {
+        self.commit_durable(request)
+    }
+
+    /// Return the queryable state of one persisted commit request.
+    pub fn commit_status(&self, request: &RequestId) -> Result<CommitStatus> {
+        let requirement = self
+            .requests
+            .get(request)
+            .ok_or_else(|| Error::Scope(format!("no commit request {request}")))?;
+        Ok(self.evaluate_commit(requirement))
+    }
+
+    /// Snapshot of every persisted commit request with its current state.
+    pub fn commit_statuses(&self) -> Vec<CommitStatus> {
+        self.requests
+            .iter()
+            .map(|requirement| self.evaluate_commit(requirement))
+            .collect()
+    }
+
+    /// Count distinct managed followers whose cumulative receipt reaches the
+    /// requirement's exact committed point in the requested frontier mode.
+    fn evaluate_commit(&self, requirement: &CommitRequirement) -> CommitStatus {
+        let mut followers = Vec::new();
+        for (follower, ack) in self.acks.iter() {
+            let frontier = match requirement.mode {
+                AckMode::Durable => &ack.durable,
+                AckMode::Applied => &ack.applied,
+            };
+            // Acknowledgements are verified against this journal when recorded
+            // and again when the book reopens, so a qualifying frontier is a
+            // real point of this timeline's history. The timeline and LSN gate
+            // additionally refuse foreign-timeline or beyond-head receipts in
+            // the counting path.
+            if frontier.timeline == requirement.point.timeline
+                && frontier.lsn >= requirement.point.lsn
+            {
+                followers.push(follower.clone());
+            }
+        }
+        followers.sort();
+        let confirmed = followers.len();
+        let state = if confirmed >= requirement.required {
+            CommitState::Satisfied
+        } else {
+            CommitState::Pending
+        };
+        CommitStatus {
+            request: requirement.request.clone(),
+            point: requirement.point.clone(),
+            required: requirement.required,
+            mode: requirement.mode,
+            state,
+            confirmed,
+            followers,
+        }
     }
 
     pub fn handoff(&self) -> Option<&Handoff> {

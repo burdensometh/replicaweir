@@ -52,6 +52,22 @@ $RW follow 127.0.0.1:8201 127.0.0.1:8200 var/entries.v1 2 10 25
 
 `read ADDRESS at TIMELINE LSN` reads a retained point on the current timeline. The point must be applied. Read ranges use inclusive lower and upper keys and return up to 64 rows. `compare-live` uses internal exclusive-cursor pages fixed to the exact shared point and returns row differences or an incomparable reason. Offline `compare`, `verify-archive` and `audit-samples` inspect persisted state. The optional archive window excludes its lower LSN and includes its upper LSN. A latency input starts with `RW-LATENCY-SAMPLES-v1`, followed by tab-separated timeline, LSN, chain and apply time in epoch milliseconds.
 
+## Durable quorum commits
+
+The ordinary `commit` command remains fully asynchronous: the batch is durable in the primary WAL and the call returns its point immediately. For commits that must wait for managed replicas, `durable-commit` (aliases `commit-durable`, `quorum-commit`, `commit-quorum`, `durable-write`, `reliable-commit`) takes a client-chosen request id, the number of distinct followers that must confirm, and a mode:
+
+```sh
+$RW durable-commit 127.0.0.1:8200 order-42 2 durable put 61 31
+request=order-42 point=main:4:<chain> required=2 mode=durable confirmed=0 state=pending satisfied=0 replayed=0 followers=-
+point=main:4:<chain> previous=<prev> committed_ms=... operations=1
+```
+
+The batch is already committed in the local WAL when the ticket is returned. If fewer than `required` distinct followers have qualifying receipts, the command reports `state=pending` (exit 0) — the transaction is not rolled back and the request stays queryable with `commit-status` (aliases `commit-query`, `commit-result`, `durable-status`, `quorum-status`, `commit-state`). Poll with `commit-wait ADDRESS REQUEST_ID [TIMEOUT_MS] [POLL_MS]`, list every request with `commit-list`, or pass `--wait [--timeout-ms MS] [--poll-ms MS]` to `durable-commit`/`commit`. The same options are available as flags on plain `commit` (`--request-id ID --require N --mode durable|applied`).
+
+Confirmation counting is by follower identity from the cumulative ACK book: one replica with several connections or repeated ACKs is one confirmation. ACKs on another timeline, with a mismatched chain, or beyond the primary's real head are rejected. In `durable` mode a follower counts once its durable inbox reaches the commit point — receiving without applying is sufficient. In `applied` mode (`--mode applied`) the follower's applied frontier must reach the real readable point, so an unapplied inbox does not satisfy it; advance the standby with `sync ... APPLY_LIMIT`/`apply` and its next cumulative receipt counts.
+
+The requirement is persisted as `commits/<request-id>.commit` next to the ACK book. Resending the identical request id with the identical write set returns the original batch with `replayed=1` and never appends a second batch; reusing the id with a different write set fails with `conflict`. After a primary restart the requirements and receipts are reloaded and the original commit points are rechecked, so a pending ticket can still become `satisfied` when replicas acknowledge the restarted primary. The CLI `record-ack ADDRESS FOLLOWER DUR_TL DUR_LSN DUR_CHAIN APP_TL APP_LSN APP_CHAIN` injects a cumulative receipt for diagnostics and tests.
+
 Offline `audit-reads KIND ROOT HISTORY_QUERY_FILE` accepts a header of `RW-HISTORY-QUERIES-v1`, followed by tab-separated label, timeline, LSN, and hex key. It reports each requested value or an unavailable point and counts journal file reads made for the queries.
 
 ## Planned handoff
