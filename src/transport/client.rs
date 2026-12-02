@@ -9,7 +9,7 @@ use crate::{
     model::{Batch, Lsn, MAX_BATCH_BYTES, Mutation, Point},
     primary::{PrimaryStatus, ack::Ack},
     seed,
-    standby::Progress,
+    standby::{Progress, Receipt, decode_receipt_list},
     timeline::{FollowerId, Handoff},
 };
 use std::{
@@ -238,5 +238,16 @@ impl Client {
             "progress",
             4096,
         )?)
+    }
+
+    /// Query the standby's durable per-batch apply receipts, optionally
+    /// restricted to an inclusive LSN range.
+    pub fn receipts(self, range: Option<(Lsn, Lsn)>) -> Result<Vec<Receipt>> {
+        let details = match range {
+            Some((from, through)) => format!("{from}\t{through}\n"),
+            None => "-\t-\n".to_string(),
+        };
+        let data = self.request("receipts", &details, "receipts", codec::MAX_FRAME)?;
+        decode_receipt_list(&data)
     }
 }

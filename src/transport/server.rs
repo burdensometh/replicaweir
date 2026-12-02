@@ -8,7 +8,7 @@ use crate::{
     inspect::{Page, PageRequest},
     primary::Primary,
     seed,
-    standby::Standby,
+    standby::{Standby, encode_receipt_list},
 };
 use std::{
     io,
@@ -213,6 +213,24 @@ impl Replica {
                 }
                 Ok(Response::single("sync", result?.encode()))
             }
+            Request::Receipts { from, through } => {
+                if let (Some(from), Some(through)) = (from, through)
+                    && from > through
+                {
+                    return Err(Error::Invalid("receipt range is reversed".into()));
+                }
+                let receipts = self
+                    .standby
+                    .receipts()
+                    .values()
+                    .filter(|receipt| {
+                        from.is_none_or(|low| receipt.point.lsn >= low)
+                            && through.is_none_or(|high| receipt.point.lsn <= high)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                Ok(Response::single("receipts", encode_receipt_list(&receipts)))
+            }
             _ => Err(Error::Invalid("request requires a primary endpoint".into())),
         }
     }
@@ -247,6 +265,7 @@ pub fn serve_standby(listener: TcpListener, standby: Standby) -> Result<()> {
                 | Request::StandbyStatus
                 | Request::ReplicaApply(_)
                 | Request::ReplicaSync { .. }
+                | Request::Receipts { .. }
         ) {
             return Err(Error::Invalid("request requires a primary endpoint".into()));
         }

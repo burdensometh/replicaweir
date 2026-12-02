@@ -3,7 +3,7 @@ use replicaweir::{
     inspect::ReadResult,
     model::Batch,
     primary::{PrimaryStatus, ack::Ack},
-    standby::Progress,
+    standby::{Progress, Receipt},
     timeline::{Handoff, Role},
     transport::SyncReport,
 };
@@ -81,4 +81,24 @@ pub fn sync(report: &SyncReport) -> String {
         report.applied,
         progress(&report.progress)
     )
+}
+
+pub fn receipt_list(receipts: &[Receipt], applied: Option<&replicaweir::model::Point>) -> String {
+    let count = receipts.len();
+    let known = receipts.iter().filter(|r| r.readable_ms.is_some()).count();
+    let unknown = count - known;
+    let frontier = applied
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "-".into());
+    let mut output = format!("receipts={count} known={known} unknown={unknown} applied={frontier}");
+    for receipt in receipts {
+        writeln!(
+            output,
+            "\nreceipt point={} readable_ms={}",
+            receipt.point,
+            receipt.readable_text()
+        )
+        .expect("writing to string");
+    }
+    output
 }

@@ -1,7 +1,7 @@
 use crate::{
     Error, Result,
     codec::{self, Lines, MAX_FRAME},
-    model::{Mutation, Point, TimelineId},
+    model::{Lsn, Mutation, Point, TimelineId},
     timeline::FollowerId,
 };
 use std::{
@@ -152,6 +152,10 @@ pub enum Request {
         max_apply: usize,
     },
     ReplicaApply(usize),
+    Receipts {
+        from: Option<Lsn>,
+        through: Option<Lsn>,
+    },
 }
 
 pub fn read_request(input: &mut impl Read) -> Result<Request> {
@@ -227,6 +231,20 @@ pub fn read_request(input: &mut impl Read) -> Result<Request> {
             }
         }
         "apply" => Request::ReplicaApply(codec::number(lines.take()?, "apply limit")?),
+        "receipts" => {
+            let [from, through] = lines.row()?;
+            let bound = |text: &str| -> Result<Option<Lsn>> {
+                if text == "-" {
+                    Ok(None)
+                } else {
+                    Ok(Some(codec::number(text, "receipt LSN")?))
+                }
+            };
+            Request::Receipts {
+                from: bound(from)?,
+                through: bound(through)?,
+            }
+        }
         command => return Err(Error::Invalid(format!("unknown request {command:?}"))),
     };
     lines.finish()?;

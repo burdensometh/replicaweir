@@ -43,8 +43,10 @@ const HELP: &str = "ReplicaWeir v1 local database replication
   window-disk ROOT TIMELINE LSN CHAIN THROUGH ENTRIES
   sync STANDBY_ADDRESS PRIMARY_ADDRESS ENTRIES_OR_CONFIG APPLY_LIMIT
   apply STANDBY_ADDRESS LIMIT
+  receipts ADDRESS_OR_STANDBY_ROOT [LSN | FROM_LSN THROUGH_LSN]
   pull-disk ROOT PRIMARY_ADDRESS ENTRIES_OR_CONFIG APPLY_LIMIT [FAULT_STAGE]
   apply-disk ROOT LIMIT [FAULT_STAGE]
+  receipts-disk STANDBY_ROOT [LSN | FROM_LSN THROUGH_LSN]  (alias apply-receipts)
   read-disk KIND ROOT [latest | at TIMELINE LSN] [all | key HEX | range LOWER UPPER LIMIT]
   lag PRIMARY_ADDRESS STANDBY_ADDRESS
   follow STANDBY_ADDRESS PRIMARY_ADDRESS ENTRIES_OR_CONFIG APPLY_LIMIT ROUNDS PAUSE_MS
@@ -218,6 +220,30 @@ pub fn dispatch(values: &[String]) -> Result<()> {
             args.finish()?;
             progress(&replica.apply_standby(limit)?)
         }
+        "receipts" => {
+            // One query verb works against a live standby address or an idle
+            // standby root directory.
+            let target = args.take("standby address or root")?;
+            let one = args.optional_number::<replicaweir::model::Lsn>("receipt LSN")?;
+            let two = args.optional_number::<replicaweir::model::Lsn>("last receipt LSN")?;
+            args.finish()?;
+            let range = receipt_range_arg(one, two)?;
+            if let Ok(address) = target.parse::<std::net::SocketAddr>() {
+                if !address.ip().is_loopback() {
+                    return Err(Error::Invalid(
+                        "receipts endpoint must use a loopback address".into(),
+                    ));
+                }
+                let client = Client::new(address)?;
+                let status = client.standby_status()?;
+                let receipts = client.receipts(range)?;
+                receipt_list(&receipts, Some(&status.applied))
+            } else {
+                let node = Standby::open(Path::new(target))?;
+                let receipts = select_local_receipts(&node, range)?;
+                receipt_list(&receipts, Some(&node.progress().applied))
+            }
+        }
         "pull-disk" => {
             let root = args.path("standby root")?;
             let source = args.client()?;
@@ -247,6 +273,21 @@ pub fn dispatch(values: &[String]) -> Result<()> {
             let mut standby = Standby::open(root)?;
             let count = standby.apply(limit, &mut fault)?;
             format!("applied_now={count} {}", progress(&standby.progress()))
+        }
+        "receipts-disk"
+        | "receipt-disk"
+        | "receipt-list"
+        | "receipts-list"
+        | "list-receipts"
+        | "apply-receipts-disk"
+        | "apply-receipts" => {
+            let root = args.path("standby root")?;
+            let one = args.optional_number::<replicaweir::model::Lsn>("receipt LSN or first")?;
+            let two = args.optional_number::<replicaweir::model::Lsn>("last receipt LSN")?;
+            args.finish()?;
+            let node = Standby::open(root)?;
+            let receipts = select_local_receipts(&node, receipt_range_arg(one, two)?)?;
+            receipt_list(&receipts, Some(&node.progress().applied))
         }
         "read-disk" => {
             let kind = args.take("primary or standby")?;
@@ -428,5 +469,40 @@ fn archive_kind(kind: &str) -> Result<inspect::ArchiveKind> {
         _ => Err(Error::Invalid(
             "archive kind must be primary or standby".into(),
         )),
+    }
+}
+
+fn receipt_range_arg(
+    one: Option<replicaweir::model::Lsn>,
+    two: Option<replicaweir::model::Lsn>,
+) -> Result<Option<(replicaweir::model::Lsn, replicaweir::model::Lsn)>> {
+    match (one, two) {
+        (None, None) => Ok(None),
+        (Some(lsn), None) => Ok(Some((lsn, lsn))),
+        (Some(from), Some(through)) => {
+            if from > through {
+                return Err(Error::Invalid(
+                    "receipt range lower LSN exceeds upper LSN".into(),
+                ));
+            }
+            Ok(Some((from, through)))
+        }
+        (None, Some(_)) => Err(Error::Invalid(
+            "a last receipt LSN requires a first LSN".into(),
+        )),
+    }
+}
+
+fn select_local_receipts(
+    node: &Standby,
+    range: Option<(replicaweir::model::Lsn, replicaweir::model::Lsn)>,
+) -> Result<Vec<replicaweir::standby::Receipt>> {
+    match range {
+        None => Ok(node.receipts().values().cloned().collect()),
+        Some((from, through)) if from == through => match node.receipt(from) {
+            Some(receipt) => Ok(vec![receipt.clone()]),
+            None => Err(Error::Scope(format!("no applied receipt at LSN {from}"))),
+        },
+        Some((from, through)) => node.receipt_range(from, through),
     }
 }
