@@ -3,7 +3,7 @@ use replicaweir::{
     inspect::ReadResult,
     model::Batch,
     primary::{PrimaryStatus, ack::Ack},
-    standby::Progress,
+    standby::{Progress, SwitchOutcome},
     timeline::{Handoff, Role},
     transport::SyncReport,
 };
@@ -80,5 +80,18 @@ pub fn sync(report: &SyncReport) -> String {
         report.received,
         report.applied,
         progress(&report.progress)
+    )
+}
+
+pub fn switch(outcome: &SwitchOutcome) -> String {
+    format!(
+        "retargeted follower_grant={} anchor={} child={} base={} rows={} row_digest={} resumed={}",
+        outcome.grant.follower,
+        outcome.grant.anchor,
+        outcome.grant.child,
+        outcome.base,
+        outcome.rows,
+        outcome.row_digest,
+        outcome.resumed
     )
 }

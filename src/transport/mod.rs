@@ -14,7 +14,8 @@ pub use types::SyncReport;
 use crate::{
     Error, Result,
     fault::{Fault, Stage},
-    standby::Standby,
+    inspect,
+    standby::{Standby, SwitchOutcome},
     timeline::{Handoff, Role},
 };
 
@@ -30,6 +31,59 @@ pub fn promote(
         ));
     }
     standby.promote(grant, fault)
+}
+
+/// Retarget a caught-up standby in place to the promoted child primary named
+/// by the handoff grant. The new primary must publish exactly the grant's
+/// child lineage whose base is the derived fork point, and its rows at that
+/// base must equal the standby's applied rows at the parent anchor. The local
+/// anchor gate and the atomic state transition live on `Standby::retarget`.
+pub fn retarget(
+    new_primary: Client,
+    standby: &mut Standby,
+    grant: &Handoff,
+    fault: &mut Fault,
+) -> Result<SwitchOutcome> {
+    let status = new_primary.primary_status().map_err(network_failure)?;
+    let lineage = grant.lineage()?;
+    if status.lineage != lineage || status.base != lineage.base() {
+        return Err(Error::Conflict(
+            "new primary is not the child line published by the handoff grant".into(),
+        ));
+    }
+    let (rows, row_digest) =
+        inspect::row_digest_at(&new_primary, &status.base).map_err(network_failure)?;
+    standby.retarget(grant, rows, row_digest, fault)
+}
+
+/// Like [`retarget`], but first proves the handoff grant is still the durable
+/// fence recorded at the old source. The old source may be absent when the
+/// operator only carries the grant file and the new primary address.
+pub fn retarget_verified(
+    new_primary: Client,
+    old_source: Option<Client>,
+    standby: &mut Standby,
+    grant: &Handoff,
+    fault: &mut Fault,
+) -> Result<SwitchOutcome> {
+    if let Some(old_source) = old_source {
+        if old_source.handoff_status().map_err(network_failure)? != *grant {
+            return Err(Error::Conflict(
+                "handoff file differs from the old source's durable fence".into(),
+            ));
+        }
+    }
+    retarget(new_primary, standby, grant, fault)
+}
+
+/// Alias of [`retarget`] in the "switch follow" vocabulary.
+pub fn switch_follow(
+    new_primary: Client,
+    standby: &mut Standby,
+    grant: &Handoff,
+    fault: &mut Fault,
+) -> Result<SwitchOutcome> {
+    retarget(new_primary, standby, grant, fault)
 }
 
 pub fn synchronize(

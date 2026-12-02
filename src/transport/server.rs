@@ -1,5 +1,5 @@
 use super::{
-    Client, WindowConfig, synchronize, types,
+    Client, WindowConfig, retarget, synchronize, types,
     wire::{self, Request},
 };
 use crate::{
@@ -196,6 +196,22 @@ impl Replica {
                     types::encode_progress(&self.standby.progress()),
                 ))
             }
+            Request::Retarget { address, grant } => {
+                let result = retarget(
+                    Client::new(address)?,
+                    &mut self.standby,
+                    &grant,
+                    &mut Fault::default(),
+                );
+                if self.standby.requires_reopen() || matches!(result, Err(Error::Io(_))) {
+                    self.failed_write = true;
+                }
+                result?;
+                Ok(Response::single(
+                    "progress",
+                    types::encode_progress(&self.standby.progress()),
+                ))
+            }
             Request::ReplicaSync {
                 address,
                 window,
@@ -247,6 +263,7 @@ pub fn serve_standby(listener: TcpListener, standby: Standby) -> Result<()> {
                 | Request::StandbyStatus
                 | Request::ReplicaApply(_)
                 | Request::ReplicaSync { .. }
+                | Request::Retarget { .. }
         ) {
             return Err(Error::Invalid("request requires a primary endpoint".into()));
         }

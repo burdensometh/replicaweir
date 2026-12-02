@@ -11,10 +11,13 @@ pub enum Stage {
     AfterIntent,
     AfterPrimary,
     AfterRole,
+    AfterSwitchIntent,
+    AfterSwitchBase,
+    AfterSwitchCommit,
 }
 
 impl Stage {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 11] = [
         Self::BeforeSend,
         Self::AfterReceive,
         Self::AfterApply,
@@ -23,6 +26,9 @@ impl Stage {
         Self::AfterIntent,
         Self::AfterPrimary,
         Self::AfterRole,
+        Self::AfterSwitchIntent,
+        Self::AfterSwitchBase,
+        Self::AfterSwitchCommit,
     ];
 }
 
@@ -37,6 +43,9 @@ impl fmt::Display for Stage {
             Self::AfterIntent => "after-intent",
             Self::AfterPrimary => "after-primary",
             Self::AfterRole => "after-role",
+            Self::AfterSwitchIntent => "after-switch-intent",
+            Self::AfterSwitchBase => "after-switch-base",
+            Self::AfterSwitchCommit => "after-switch-commit",
         })
     }
 }

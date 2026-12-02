@@ -13,8 +13,8 @@ pub struct Applied {
 }
 
 impl Applied {
-    pub fn read(root: &Path) -> Result<Self> {
-        let data = disk::read(&root.join("applied.v1"), 1024)?;
+    pub fn read_at(path: &Path) -> Result<Self> {
+        let data = disk::read(path, 1024)?;
         let mut lines = Lines::new(&data)?;
         lines.tag("RW-APPLIED-v1")?;
         let point = codec::tuple_point(lines.row()?)?;
@@ -27,8 +27,12 @@ impl Applied {
         disk::publish(&root.join("applied.v1"), &self.encode())
     }
 
-    pub fn publish(&self, root: &Path) -> Result<()> {
-        disk::replace(&root.join("applied.v1"), &self.encode())
+    pub fn create_at(&self, path: &Path) -> Result<()> {
+        disk::publish(path, &self.encode())
+    }
+
+    pub fn publish_at(&self, path: &Path) -> Result<()> {
+        disk::replace(path, &self.encode())
     }
 
     fn encode(&self) -> Vec<u8> {

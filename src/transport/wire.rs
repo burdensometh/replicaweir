@@ -152,6 +152,10 @@ pub enum Request {
         max_apply: usize,
     },
     ReplicaApply(usize),
+    Retarget {
+        address: SocketAddr,
+        grant: crate::timeline::Handoff,
+    },
 }
 
 pub fn read_request(input: &mut impl Read) -> Result<Request> {
@@ -159,76 +163,86 @@ pub fn read_request(input: &mut impl Read) -> Result<Request> {
     let bytes = receive(input, MAX_COMMAND)?;
     let mut lines = Lines::new(&bytes)?;
     lines.tag("RW-REQUEST-v1")?;
-    let request = match lines.take()? {
-        "primary-status" => Request::PrimaryStatus,
-        "commit" => {
-            let count: usize = codec::number(lines.take()?, "operation count")?;
-            if !(1..=crate::model::MAX_OPS).contains(&count) {
-                return Err(Error::Invalid("invalid commit operation count".into()));
+    let request =
+        match lines.take()? {
+            "primary-status" => Request::PrimaryStatus,
+            "commit" => {
+                let count: usize = codec::number(lines.take()?, "operation count")?;
+                if !(1..=crate::model::MAX_OPS).contains(&count) {
+                    return Err(Error::Invalid("invalid commit operation count".into()));
+                }
+                let operations = (0..count)
+                    .map(|_| Mutation::decode(lines.take()?))
+                    .collect::<Result<Vec<_>>>()?;
+                Request::Commit(operations)
             }
-            let operations = (0..count)
-                .map(|_| Mutation::decode(lines.take()?))
-                .collect::<Result<Vec<_>>>()?;
-            Request::Commit(operations)
-        }
-        "point" => Request::Point(codec::number(lines.take()?, "LSN")?),
-        "batch" => Request::Batch(codec::number(lines.take()?, "LSN")?),
-        "window" => {
-            let after = codec::tuple_point(lines.row()?)?;
-            let [through, credit] = lines.row()?;
-            Request::Window {
-                after,
-                through: codec::number(through, "end LSN")?,
-                credit: codec::number(credit, "window credit")?,
+            "point" => Request::Point(codec::number(lines.take()?, "LSN")?),
+            "batch" => Request::Batch(codec::number(lines.take()?, "LSN")?),
+            "window" => {
+                let after = codec::tuple_point(lines.row()?)?;
+                let [through, credit] = lines.row()?;
+                Request::Window {
+                    after,
+                    through: codec::number(through, "end LSN")?,
+                    credit: codec::number(credit, "window credit")?,
+                }
             }
-        }
-        "ack" => Request::Ack(Ack::decode(&codec::unhex(lines.take()?)?)?),
-        "ack-status" => Request::AckStatus(FollowerId::new(lines.take()?)?),
-        "seed" => Request::Seed {
-            chunk_rows: codec::number(lines.take()?, "chunk rows")?,
-        },
-        "fence" => Request::Fence(Handoff::decode(&codec::unhex(lines.take()?)?)?),
-        "handoff-status" => Request::HandoffStatus,
-        "read" => {
-            let [timeline, lsn, min, max, limit] = lines.row()?;
-            let at = match (timeline, lsn) {
-                ("-", "-") => None,
-                (t, l) => Some((TimelineId::new(t)?, codec::number(l, "read LSN")?)),
-            };
-            let lower = if min == "-" {
-                None
-            } else {
-                Some(codec::unhex(min)?)
-            };
-            let upper = if max == "-" {
-                None
-            } else {
-                Some(codec::unhex(max)?)
-            };
-            Request::Read(Query::new(
-                at,
-                lower,
-                upper,
-                codec::number(limit, "read limit")?,
-            )?)
-        }
-        "page" => Request::Page(crate::inspect::PageRequest::decode(&mut lines)?),
-        "standby-status" => Request::StandbyStatus,
-        "sync" => {
-            let [address, window, max_apply] = lines.row()?;
-            Request::ReplicaSync {
-                address: require_loopback(
-                    address
-                        .parse()
-                        .map_err(|_| Error::Invalid("invalid source socket address".into()))?,
-                )?,
-                window: codec::number(window, "window credit")?,
-                max_apply: codec::number(max_apply, "apply limit")?,
+            "ack" => Request::Ack(Ack::decode(&codec::unhex(lines.take()?)?)?),
+            "ack-status" => Request::AckStatus(FollowerId::new(lines.take()?)?),
+            "seed" => Request::Seed {
+                chunk_rows: codec::number(lines.take()?, "chunk rows")?,
+            },
+            "fence" => Request::Fence(Handoff::decode(&codec::unhex(lines.take()?)?)?),
+            "handoff-status" => Request::HandoffStatus,
+            "read" => {
+                let [timeline, lsn, min, max, limit] = lines.row()?;
+                let at = match (timeline, lsn) {
+                    ("-", "-") => None,
+                    (t, l) => Some((TimelineId::new(t)?, codec::number(l, "read LSN")?)),
+                };
+                let lower = if min == "-" {
+                    None
+                } else {
+                    Some(codec::unhex(min)?)
+                };
+                let upper = if max == "-" {
+                    None
+                } else {
+                    Some(codec::unhex(max)?)
+                };
+                Request::Read(Query::new(
+                    at,
+                    lower,
+                    upper,
+                    codec::number(limit, "read limit")?,
+                )?)
             }
-        }
-        "apply" => Request::ReplicaApply(codec::number(lines.take()?, "apply limit")?),
-        command => return Err(Error::Invalid(format!("unknown request {command:?}"))),
-    };
+            "page" => Request::Page(crate::inspect::PageRequest::decode(&mut lines)?),
+            "standby-status" => Request::StandbyStatus,
+            "sync" => {
+                let [address, window, max_apply] = lines.row()?;
+                Request::ReplicaSync {
+                    address: require_loopback(
+                        address
+                            .parse()
+                            .map_err(|_| Error::Invalid("invalid source socket address".into()))?,
+                    )?,
+                    window: codec::number(window, "window credit")?,
+                    max_apply: codec::number(max_apply, "apply limit")?,
+                }
+            }
+            "apply" => Request::ReplicaApply(codec::number(lines.take()?, "apply limit")?),
+            "retarget" => {
+                let [address, grant] = lines.row()?;
+                Request::Retarget {
+                    address: require_loopback(address.parse().map_err(|_| {
+                        Error::Invalid("invalid new primary socket address".into())
+                    })?)?,
+                    grant: Handoff::decode(&codec::unhex(grant)?)?,
+                }
+            }
+            command => return Err(Error::Invalid(format!("unknown request {command:?}"))),
+        };
     lines.finish()?;
     Ok(request)
 }

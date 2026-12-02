@@ -1,4 +1,7 @@
 mod apply;
+mod switch;
+
+pub use switch::SwitchOutcome;
 
 use crate::{
     Error, Result,
@@ -8,10 +11,11 @@ use crate::{
     model::{self, Batch, Lsn, Point, Snapshot},
     primary::{ack::Ack, journal::Journal},
     seed,
-    timeline::{self, FollowerId, Handoff, Role},
+    timeline::{self, FollowerId, Handoff, Role, SwitchPhase, SwitchRecord},
 };
 use apply::Applied;
 use std::path::{Path, PathBuf};
+use switch::LayoutPaths;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Progress {
@@ -45,6 +49,8 @@ pub struct Standby {
     current: Snapshot,
     applied: Applied,
     role: Role,
+    paths: LayoutPaths,
+    switch: Option<SwitchRecord>,
     requires_reopen: bool,
     _lock: disk::WriterLock,
 }
@@ -76,13 +82,24 @@ impl Standby {
     pub fn open(root: &Path) -> Result<Self> {
         let lock = disk::WriterLock::acquire(root)?;
         let follower = read_id(root)?;
-        let base = seed::load(&root.join("base"))?;
-        let inbox = Journal::open(&root.join("inbox"), &base.point)?;
-        let applied = Applied::read(root)?;
+        let role = timeline::role(root)?;
+        let switch = timeline::switch_record(root)?;
+        // A committed switch record selects the child-line generation staged by
+        // the retarget; an intent record leaves the complete legacy follow
+        // state active until the transition is resumed and committed.
+        let paths = match &switch {
+            Some(record) if record.phase == SwitchPhase::Committed => LayoutPaths::follow(root),
+            _ => LayoutPaths::legacy(root),
+        };
+        let base = seed::load(&paths.base)?;
+        let inbox = Journal::open(&paths.inbox, &base.point)?;
+        let applied = Applied::read_at(&paths.applied)?;
         inbox.verify(&applied.point)?;
         apply::check_interval(inbox.head(), &applied.point)?;
         let current = inbox.replay(base.clone(), applied.point.lsn)?;
-        let role = timeline::role(root)?;
+        if let Some(record) = &switch {
+            switch::validate_open_record(record, &base, &applied)?;
+        }
         if let Role::Primary(handoff) = &role {
             if handoff.follower != follower
                 || handoff.anchor != current.point
@@ -102,9 +119,15 @@ impl Standby {
             current,
             applied,
             role,
+            paths,
+            switch,
             requires_reopen: false,
             _lock: lock,
         })
+    }
+
+    pub fn switch_record(&self) -> Option<&SwitchRecord> {
+        self.switch.as_ref()
     }
 
     pub fn progress(&self) -> Progress {
@@ -157,6 +180,15 @@ impl Standby {
                 "handoff pending; resume promotion before ingesting".into(),
             ));
         }
+        if self
+            .switch
+            .as_ref()
+            .is_some_and(|record| record.phase == SwitchPhase::Intent)
+        {
+            return Err(Error::Conflict(
+                "retarget pending; resume the switch before ingesting".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -201,7 +233,7 @@ impl Standby {
                 point: batch.point.clone(),
                 changed_ms: time_ms,
             };
-            let result = applied.publish(&self.root);
+            let result = applied.publish_at(&self.paths.applied);
             if matches!(result, Err(Error::Io(_))) {
                 self.requires_reopen = true;
             }

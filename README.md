@@ -66,10 +66,24 @@ $RW serve-primary var/replica 127.0.0.1:8202
 
 `fence` permanently disables writes to the old source before issuing a receipt. `promote` checks the live source holds that durable receipt and checks the local applied point. The new root inherits the rows and starts a child timeline at the fork LSN. New batches start at its next LSN. Repeating the same promote invocation recovers an interrupted role transition. The source remains readable and can be restarted at its previous address for proof verification.
 
+### Retarget another caught-up standby to the new primary
+
+A second standby that already followed the old source to the same fork anchor can follow the promoted child in place without re-downloading a seed. Sync and apply it until its cumulative durable and applied points both equal the fence anchor exactly, then stop its service. The same handoff file names the parent anchor and child timeline:
+
+```sh
+$RW retarget var/replica-b 127.0.0.1:8202 var/handoff.v1
+$RW serve-standby var/replica-b 127.0.0.1:8203
+$RW sync 127.0.0.1:8203 127.0.0.1:8202 var/entries.v1 2
+```
+
+`retarget` verifies the new primary publishes the grant's child lineage and the derived fork base, pages its base rows to confirm the local applied rows are identical, and only then reuses the local data. The local durable head and applied point must both stop at the verifiable parent anchor; a frontier past the fork LSN (`crossed the fork`) or the same LSN on another chain (`different chain`) is rejected and leaves no switch record. The transition is one atomic metadata commit over a fully staged child generation: an interrupted `retarget` reopened sees either the complete old follow state or the complete new child base, and repeating the command resumes it (`resumed=true` for an already committed switch). After the switch the standby's base is the child fork point, so its first sync receives the child line's first batch; a later `sync` aimed at the old source address is rejected by the timeline check. The command also accepts the live RPC form `retarget STANDBY_ADDRESS NEW_PRIMARY_ADDRESS HANDOFF_FILE` for a running standby, and the aliases `switch-follow`, `refollow`, `reanchor` and `switch`.
+
+The offline command supports the fault boundaries `after-switch-intent`, `after-switch-base` and `after-switch-commit` (the promote-style `after-intent`, `after-primary` and `after-role` names map to the same boundaries); each enabled fault terminates the invocation with 75 at the named boundary and the same re-invocation recovers.
+
 ## v1 persistence and fault controls
 
 The v1 formats are written and read during normal operation. Primary and standby journal segments are immutable per-batch files. The applied frontier, role, lineages, handoff and per-follower cumulative receipts are separately checksummed records. A seed directory contains an ordered manifest and a complete set of checksummed row chunks. The standby accepts a seed at a retained historical point and follows subsequent batches. The v1 window configuration stores entry count. See [v1 formats](docs/v1.md).
 
-The offline `pull-disk` command supports `before-send`, `after-receive`, `after-apply`, `before-ack` and `after-ack`. `apply-disk` supports `after-apply`. `promote` supports `after-intent`, `after-primary` and `after-role`. Each enabled fault terminates that invocation with 75 at the named boundary. These commands require an idle standby directory. A source started with `drop-ack-reply-once` records its first successful ACK and closes that connection before returning the reply.
+The offline `pull-disk` command supports `before-send`, `after-receive`, `after-apply`, `before-ack` and `after-ack`. `apply-disk` supports `after-apply`. `promote` supports `after-intent`, `after-primary` and `after-role`. `retarget` supports `after-switch-intent`, `after-switch-base` and `after-switch-commit` (with the promote stage names accepted as aliases). Each enabled fault terminates that invocation with 75 at the named boundary. These commands require an idle standby directory. A source started with `drop-ack-reply-once` records its first successful ACK and closes that connection before returning the reply.
 
 The listener is loopback-only and assumes trusted processes on an isolated host. Timeline and follower IDs are operator assigned and must be unique in the deployment. Integrity hashes detect record and chain mismatches. User authentication, consensus election, forced failover, and automatic source discovery are outside the service boundary. A source keeps its full v1 history.

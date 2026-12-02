@@ -190,6 +190,23 @@ impl Scan {
         self.digest = model::extend_row_digest(self.digest, &row.0, &row.1);
         row
     }
+
+    fn digest(&self) -> Digest {
+        self.digest
+    }
+}
+
+/// Page through every row at a fixed point on a source and return the row
+/// count together with the canonical row digest. Used to prove that a child
+/// fork base carries exactly the rows of the parent anchor it inherits.
+pub fn row_digest_at(client: &Client, point: &Point) -> Result<(usize, Digest)> {
+    let mut scan = Scan::new(*client, point, MAX_READ_ROWS);
+    let mut count = 0;
+    while scan.peek()?.is_some() {
+        scan.consume();
+        count += 1;
+    }
+    Ok((count, scan.digest()))
 }
 
 #[derive(Default)]

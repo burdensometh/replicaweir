@@ -1,6 +1,6 @@
 use crate::{
     Error, Result,
-    codec::{self, Lines},
+    codec::{self, Digest, Lines},
     model::{Point, TimelineId},
 };
 
@@ -157,5 +157,85 @@ impl Role {
         };
         lines.finish()?;
         Ok(role)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchPhase {
+    Intent,
+    Committed,
+}
+
+impl SwitchPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Intent => "intent",
+            Self::Committed => "committed",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "intent" => Ok(Self::Intent),
+            "committed" => Ok(Self::Committed),
+            _ => Err(Error::Corrupt(format!("invalid switch phase {value:?}"))),
+        }
+    }
+}
+
+/// Durable record of a standby's in-place retarget from the fenced parent
+/// line to the promoted child line. The phase transition is published with an
+/// atomic metadata rename: an `intent` record leaves the complete old follow
+/// state active, while a `committed` record selects the complete new base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchRecord {
+    pub grant: Handoff,
+    pub phase: SwitchPhase,
+    pub rows: u64,
+    pub row_digest: Digest,
+}
+
+impl SwitchRecord {
+    pub fn new(grant: Handoff, phase: SwitchPhase, rows: u64, row_digest: Digest) -> Self {
+        Self {
+            grant,
+            phase,
+            rows,
+            row_digest,
+        }
+    }
+
+    pub fn lineage(&self) -> Result<Lineage> {
+        self.grant.lineage()
+    }
+
+    pub fn base_point(&self) -> Result<Point> {
+        Ok(self.grant.lineage()?.base())
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        codec::seal(&format!(
+            "RW-SWITCH-v1\n{}\n{}\n{}\n{}\n",
+            self.phase.as_str(),
+            codec::hex(&self.grant.encode()),
+            self.rows,
+            self.row_digest,
+        ))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut lines = Lines::new(bytes)?;
+        lines.tag("RW-SWITCH-v1")?;
+        let phase = SwitchPhase::parse(lines.take()?)?;
+        let grant = Handoff::decode(&codec::unhex(lines.take()?)?)?;
+        let rows = codec::number(lines.take()?, "switch row count")?;
+        let row_digest = codec::parse_digest(lines.take()?)?;
+        lines.finish()?;
+        Ok(Self {
+            grant,
+            phase,
+            rows,
+            row_digest,
+        })
     }
 }

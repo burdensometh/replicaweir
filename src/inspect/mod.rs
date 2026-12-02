@@ -9,7 +9,7 @@ pub use archive::{ArchiveKind, ArchiveReport, verify_archive};
 pub use history::{
     HistoryAnswer, HistoryAudit, HistoryQuery, Observation, audit_history, load_history_queries,
 };
-pub use live::{Page, PageRequest, compare_live};
+pub use live::{Page, PageRequest, compare_live, row_digest_at};
 pub use query::{MAX_READ_ROWS, Query, ReadResult};
 pub use reconcile::{Comparison, compare};
 pub use samples::{

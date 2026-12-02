@@ -1,6 +1,6 @@
 mod records;
 
-pub use records::{FollowerId, Handoff, Lineage, Role};
+pub use records::{FollowerId, Handoff, Lineage, Role, SwitchPhase, SwitchRecord};
 
 use crate::{
     Error, Result, disk,
@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 const ROLE: &str = "role.v1";
 const INTENT: &str = "promotion.v1";
+const SWITCH: &str = "switch.v1";
 const PROMOTED: &str = "primary";
 
 pub(crate) fn create_role(root: &Path) -> Result<()> {
@@ -28,6 +29,21 @@ pub(crate) fn pending(root: &Path) -> Result<Option<Handoff>> {
         .as_deref()
         .map(Handoff::decode)
         .transpose()
+}
+
+pub fn switch_record(root: &Path) -> Result<Option<SwitchRecord>> {
+    disk::read_optional(&root.join(SWITCH), 4096)?
+        .as_deref()
+        .map(SwitchRecord::decode)
+        .transpose()
+}
+
+pub(crate) fn publish_switch_intent(root: &Path, record: &SwitchRecord) -> Result<()> {
+    disk::publish(&root.join(SWITCH), &record.encode())
+}
+
+pub(crate) fn commit_switch(root: &Path, record: &SwitchRecord) -> Result<()> {
+    disk::replace(&root.join(SWITCH), &record.encode())
 }
 
 pub(crate) fn promote(

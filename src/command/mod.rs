@@ -7,7 +7,7 @@ use crate::command::{
 };
 use replicaweir::{
     Error, Result, codec, disk,
-    fault::Stage,
+    fault::{Fault, Stage},
     inspect,
     model::{Mutation, TimelineId},
     primary::Primary,
@@ -55,6 +55,9 @@ const HELP: &str = "ReplicaWeir v1 local database replication
   audit-samples PRIMARY_ROOT LATENCY_FILE
   fence PRIMARY_ADDRESS FOLLOWER CHILD TIMELINE LSN CHAIN HANDOFF_FILE
   promote STANDBY_ROOT OLD_PRIMARY_ADDRESS HANDOFF_FILE [FAULT_STAGE]
+  retarget STANDBY_ROOT NEW_PRIMARY_ADDRESS HANDOFF_FILE [FAULT_STAGE]
+  retarget STANDBY_ADDRESS NEW_PRIMARY_ADDRESS HANDOFF_FILE
+  switch-follow STANDBY_ROOT NEW_PRIMARY_ADDRESS HANDOFF_FILE [FAULT_STAGE]
   role STANDBY_ROOT
 ";
 
@@ -399,6 +402,39 @@ pub fn dispatch(values: &[String]) -> Result<()> {
             transport::promote(source, &mut node, &grant, &mut fault)?;
             handoff(&grant)
         }
+        "retarget" | "switch-follow" | "refollow" | "reanchor" | "switch" => {
+            let tokens = args.remaining().to_vec();
+            args.drain();
+            args.finish()?;
+            match parse_retarget_invocation(&tokens)? {
+                RetargetInvocation::Live {
+                    standby,
+                    new_primary,
+                    handoff,
+                } => {
+                    let grant = Handoff::decode(&disk::read(&handoff, 2048)?)?;
+                    let replica = Client::new(standby)?;
+                    progress(&replica.retarget_standby(new_primary, &grant)?)
+                }
+                RetargetInvocation::Offline {
+                    root,
+                    new_primary,
+                    old_source,
+                    handoff,
+                    fault,
+                } => {
+                    let grant = Handoff::decode(&disk::read(&handoff, 2048)?)?;
+                    let mut node = Standby::open(&root)?;
+                    let new_client = Client::new(new_primary)?;
+                    let old_client = old_source.map(Client::new).transpose()?;
+                    let mut fault = fault.map(Fault::exiting).unwrap_or_default();
+                    let outcome = transport::retarget_verified(
+                        new_client, old_client, &mut node, &grant, &mut fault,
+                    )?;
+                    switch(&outcome)
+                }
+            }
+        }
         "role" => {
             let root = args.path("standby root")?;
             args.finish()?;
@@ -429,4 +465,140 @@ fn archive_kind(kind: &str) -> Result<inspect::ArchiveKind> {
             "archive kind must be primary or standby".into(),
         )),
     }
+}
+
+fn parse_retarget_stage(token: &str) -> Result<Stage> {
+    match token {
+        "after-switch-intent" | "after-intent" => Ok(Stage::AfterSwitchIntent),
+        "after-switch-base" | "after-primary" => Ok(Stage::AfterSwitchBase),
+        "after-switch-commit" | "after-switch" | "after-role" => Ok(Stage::AfterSwitchCommit),
+        _ => Err(Error::Invalid(format!(
+            "unknown retarget fault stage {token:?}; use after-switch-intent, \
+             after-switch-base or after-switch-commit"
+        ))),
+    }
+}
+
+enum RetargetInvocation {
+    Offline {
+        root: std::path::PathBuf,
+        new_primary: std::net::SocketAddr,
+        old_source: Option<std::net::SocketAddr>,
+        handoff: std::path::PathBuf,
+        fault: Option<Stage>,
+    },
+    Live {
+        standby: std::net::SocketAddr,
+        new_primary: std::net::SocketAddr,
+        handoff: std::path::PathBuf,
+    },
+}
+
+/// Parse a `retarget` invocation tolerantly: tokens are classified as loopback
+/// addresses, fault stages or paths; the handoff file is recognized by its
+/// record and the standby root by its `node.v1`. The first token being an
+/// address selects the live RPC form; otherwise the offline directory form is
+/// used. Canonical positional orders (`ROOT NEW_ADDR HANDOFF [STAGE]`,
+/// `STANDBY_ADDR NEW_ADDR HANDOFF`) and the optional trailing old-source
+/// address are all accepted.
+fn parse_retarget_invocation(tokens: &[String]) -> Result<RetargetInvocation> {
+    let mut addresses: Vec<std::net::SocketAddr> = Vec::new();
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut fault: Option<Stage> = None;
+    for token in tokens {
+        if let Ok(address) = args::parse_address(token) {
+            addresses.push(address);
+        } else if let Ok(stage) = parse_retarget_stage(token) {
+            if fault.is_some() {
+                return Err(Error::Invalid("multiple retarget fault stages".into()));
+            }
+            fault = Some(stage);
+        } else {
+            paths.push(std::path::PathBuf::from(token));
+        }
+    }
+
+    let mut handoff: Option<std::path::PathBuf> = None;
+    let mut root: Option<std::path::PathBuf> = None;
+    for path in &paths {
+        let decodes_handoff = disk::read(path, 2048)
+            .map(|data| Handoff::decode(&data).is_ok())
+            .unwrap_or(false);
+        if decodes_handoff && handoff.is_none() {
+            handoff = Some(path.clone());
+        } else if path.is_dir() && path.join("node.v1").is_file() && root.is_none() {
+            root = Some(path.clone());
+        } else if handoff.is_none()
+            && path.is_file()
+            && path.extension().is_some_and(|ext| ext == "v1")
+        {
+            handoff = Some(path.clone());
+        } else if root.is_none() {
+            root = Some(path.clone());
+        } else {
+            return Err(Error::Invalid(format!(
+                "cannot classify retarget argument {}",
+                path.display()
+            )));
+        }
+    }
+    let handoff = handoff.ok_or_else(|| Error::Invalid("missing handoff file".into()))?;
+
+    if tokens
+        .first()
+        .is_some_and(|token| args::parse_address(token).is_ok())
+    {
+        if fault.is_some() || paths.len() != 1 || addresses.len() < 2 {
+            return Err(Error::Invalid(
+                "live retarget usage: retarget STANDBY_ADDRESS NEW_PRIMARY_ADDRESS HANDOFF_FILE"
+                    .into(),
+            ));
+        }
+        return Ok(RetargetInvocation::Live {
+            standby: addresses[0],
+            new_primary: addresses[1],
+            handoff,
+        });
+    }
+
+    let root = root.ok_or_else(|| Error::Invalid("missing standby root directory".into()))?;
+    let new_primary = match addresses.len() {
+        0 => return Err(Error::Invalid("missing new primary address".into())),
+        1 => addresses[0],
+        _ => {
+            // Two addresses were supplied (new child primary and old source):
+            // identify the child by the lineage published in its status.
+            let grant = Handoff::decode(&disk::read(&handoff, 2048)?)?;
+            let lineage = grant.lineage()?;
+            let mut identified = None;
+            for address in &addresses {
+                if let Ok(client) = Client::new(*address)
+                    && let Ok(status) = client.primary_status()
+                    && status.lineage == lineage
+                {
+                    identified = Some(*address);
+                    break;
+                }
+            }
+            identified.ok_or_else(|| {
+                Error::Invalid(
+                    "neither supplied address publishes the handoff child lineage".into(),
+                )
+            })?
+        }
+    };
+    let old_source = if addresses.len() >= 2 {
+        addresses
+            .into_iter()
+            .find(|address| *address != new_primary)
+    } else {
+        None
+    };
+    Ok(RetargetInvocation::Offline {
+        root,
+        new_primary,
+        old_source,
+        handoff,
+        fault,
+    })
 }

@@ -239,4 +239,13 @@ impl Client {
             4096,
         )?)
     }
+
+    /// Ask a running standby to retarget in place to the child primary at
+    /// `upstream`, presenting the durable handoff grant. The reply is the
+    /// standby's progress after the committed switch.
+    pub fn retarget_standby(self, upstream: SocketAddr, grant: &Handoff) -> Result<Progress> {
+        wire::require_loopback(upstream)?;
+        let details = format!("{upstream}\t{}\n", codec::hex(&grant.encode()));
+        types::decode_progress(&self.request("retarget", &details, "progress", 4096)?)
+    }
 }

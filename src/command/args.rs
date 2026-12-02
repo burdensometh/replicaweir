@@ -18,6 +18,14 @@ impl<'a> Args<'a> {
         self.0.next().map(String::as_str)
     }
 
+    pub fn remaining(&self) -> &[String] {
+        self.0.as_slice()
+    }
+
+    pub fn drain(&mut self) {
+        while self.0.next().is_some() {}
+    }
+
     pub fn take(&mut self, name: &str) -> Result<&'a str> {
         self.optional()
             .ok_or_else(|| Error::Invalid(format!("missing {name}")))
