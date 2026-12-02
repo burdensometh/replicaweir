@@ -139,13 +139,15 @@ impl Source {
             Request::Read(query) => Response::single(
                 "read",
                 query
-                    .read_from(self.primary.snapshot(), |lsn| self.primary.snapshot_at(lsn))?
+                    .read_history(self.primary.snapshot(), |timeline, lsn| {
+                        self.primary.history_at(timeline, lsn)
+                    })?
                     .encode(),
             ),
             Request::Page(request) => Response::single(
                 "page",
-                page(&request, self.primary.snapshot(), |lsn| {
-                    self.primary.snapshot_at(lsn)
+                page(&request, self.primary.snapshot(), |point| {
+                    self.primary.history_at(&point.timeline, point.lsn)
                 })?
                 .encode(),
             ),
@@ -176,8 +178,15 @@ impl Replica {
             )),
             Request::Page(request) => Ok(Response::single(
                 "page",
-                page(&request, self.standby.snapshot(), |lsn| {
-                    self.standby.snapshot_at(lsn)
+                page(&request, self.standby.snapshot(), |point| {
+                    if point.timeline != self.standby.snapshot().point.timeline {
+                        return Err(Error::Scope(format!(
+                            "expected timeline {}, found {}",
+                            self.standby.snapshot().point.timeline,
+                            point.timeline
+                        )));
+                    }
+                    self.standby.snapshot_at(point.lsn)
                 })?
                 .encode(),
             )),
@@ -260,13 +269,12 @@ pub fn serve_standby(listener: TcpListener, standby: Standby) -> Result<()> {
 fn page(
     request: &PageRequest,
     latest: &crate::model::Snapshot,
-    historical: impl FnOnce(u64) -> Result<crate::model::Snapshot>,
+    historical: impl FnOnce(&crate::model::Point) -> Result<crate::model::Snapshot>,
 ) -> Result<Page> {
-    latest.point.require_timeline(&request.point().timeline)?;
-    if request.point().lsn == latest.point.lsn {
+    if request.point() == &latest.point {
         request.read(latest)
     } else {
-        request.read(&historical(request.point().lsn)?)
+        request.read(&historical(request.point())?)
     }
 }
 

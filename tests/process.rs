@@ -255,14 +255,54 @@ fn promotion_fault_recovery_preserves_fencing_and_publishes_one_writer() {
                 .get(b"a"),
             Some(b"fenced-value".as_slice())
         );
-        let foreign = Query::exact(Some((id("parent"), actual.lsn)), b"a".into()).unwrap();
+        // The inherited fork point stays readable on the parent timeline and
+        // returns the parent point identity, not the child's same-LSN point.
+        let inherited = child
+            .read(&Query::exact(Some((id("parent"), actual.lsn)), b"a".into()).unwrap())
+            .unwrap();
+        assert_eq!(inherited.point, actual);
+        assert_eq!(inherited.get(b"a"), Some(b"fenced-value".as_slice()));
+        // The same LSN on the child timeline is a distinct chain point.
+        let same_lsn = child
+            .read(&Query::exact(Some((id(stage), actual.lsn)), b"a".into()).unwrap())
+            .unwrap();
+        assert_eq!(same_lsn.point.timeline, id(stage));
+        assert_eq!(same_lsn.point.lsn, actual.lsn);
+        assert_ne!(same_lsn.point, actual);
+        assert_eq!(same_lsn.get(b"a"), Some(b"fenced-value".as_slice()));
+        // Only the exact fork anchor is retained on the ancestor timeline.
+        let missing = Query::exact(
+            Some((id("parent"), actual.lsn.saturating_sub(1))),
+            b"a".into(),
+        )
+        .unwrap();
+        assert!(child.read(&missing).is_err());
+        let foreign = Query::exact(Some((id("unrelated"), actual.lsn)), b"a".into()).unwrap();
         assert!(child.read(&foreign).is_err());
 
+        // Reopen the new primary: the ancestor point remains readable while
+        // child-timeline commits continue from the next LSN.
         drop(promoted);
+        let restarted_child = Service::start("primary", &replica_path, &[]);
+        let child = restarted_child.client();
+        let again = child
+            .read(&Query::exact(Some((id("parent"), actual.lsn)), b"a".into()).unwrap())
+            .unwrap();
+        assert_eq!(again.point, actual);
+        let continued = child.commit(&[set(b"branch", b"second-commit")]).unwrap();
+        assert_eq!(continued.point.timeline, id(stage));
+        assert_eq!(continued.point.lsn, actual.lsn + 2);
+
+        drop(restarted_child);
         drop(main);
-        let reopened = Service::start("primary", &main_path, &[]);
-        assert!(reopened.client().primary_status().unwrap().fenced);
-        assert!(reopened.client().commit(&[set(b"illegal", b"no")]).is_err());
+        let restarted_old = Service::start("primary", &main_path, &[]);
+        assert!(restarted_old.client().primary_status().unwrap().fenced);
+        assert!(
+            restarted_old
+                .client()
+                .commit(&[set(b"illegal", b"no")])
+                .is_err()
+        );
     }
 }
 
@@ -292,4 +332,234 @@ fn explicit_origin_and_window_cutoff_survive_connection_reopen() {
             .batches,
         [b]
     );
+}
+
+#[test]
+fn new_primary_reads_inherited_ancestor_points_with_explicit_gaps() {
+    let fixture = Fixture::new();
+    let source_dir = fixture.path("source");
+    let standby_dir = fixture.path("standby");
+    let seed_dir = fixture.path("seed");
+    let receipt = fixture.path("handoff.v1");
+    let history = fixture.path("history.tsv");
+    Primary::create(&source_dir, id("line")).unwrap();
+    let main = Service::start("primary", &source_dir, &[]);
+    let src = main.client();
+    // Two batches on the parent timeline; the seed is exported at LSN 1 so the
+    // standby inbox genuinely contains the LSN 2 anchor batch.
+    let first = src
+        .commit(&[set(b"a", b"one"), set(b"b", b"keep")])
+        .unwrap();
+    src.export_seed(&seed_dir, 2).unwrap();
+    let follower = FollowerId::new("line-reader").unwrap();
+    Standby::create(&standby_dir, follower.clone(), &seed_dir).unwrap();
+    let reader = Service::start("standby", &standby_dir, &[]);
+    let dst = reader.client();
+    let second = src
+        .commit(&[set(b"a", b"two"), Mutation::Delete(b"b".into())])
+        .unwrap();
+    let anchor = second.point.clone();
+    let credit = WindowConfig::new(2).unwrap();
+    dst.sync_standby(main.address, credit, 1).unwrap();
+    assert_eq!(dst.standby_status().unwrap().applied, anchor);
+    drop(reader);
+
+    // Planned handoff: fence the source, promote the standby, start the child.
+    let grant = Handoff::new(anchor.clone(), follower, id("branch")).unwrap();
+    let grant = src.fence(&grant).unwrap();
+    fs::write(&receipt, grant.encode()).unwrap();
+    ok(&[
+        "promote",
+        path(&standby_dir),
+        &main.address.to_string(),
+        path(&receipt),
+    ]);
+    let child_service = Service::start("primary", &standby_dir, &[]);
+    let child = child_service.client();
+    let third = child.commit(&[set(b"c", b"child-row")]).unwrap();
+    assert_eq!(third.point.timeline, id("branch"));
+    assert_eq!(third.point.lsn, anchor.lsn + 1);
+
+    // The parent fork anchor is readable on the parent timeline and returns
+    // the parent point identity and parent rows.
+    let inherited = child
+        .read(&Query::exact(Some((id("line"), anchor.lsn)), b"a".into()).unwrap())
+        .unwrap();
+    assert_eq!(inherited.point, anchor);
+    assert_eq!(inherited.get(b"a"), Some(b"two".as_slice()));
+    let inherited_deleted = child
+        .read(&Query::exact(Some((id("line"), anchor.lsn)), b"b".into()).unwrap())
+        .unwrap();
+    assert_eq!(inherited_deleted.point, anchor);
+    assert_eq!(inherited_deleted.get(b"b"), None);
+
+    // The same LSN on the child timeline is the distinct fork base point.
+    let same_lsn = child
+        .read(&Query::exact(Some((id("branch"), anchor.lsn)), b"a".into()).unwrap())
+        .unwrap();
+    assert_eq!(same_lsn.point.timeline, id("branch"));
+    assert_eq!(same_lsn.point.lsn, anchor.lsn);
+    assert_ne!(same_lsn.point, anchor);
+    assert_eq!(same_lsn.get(b"a"), Some(b"two".as_slice()));
+
+    // Ancestor queries are bounded to the inherited fork anchor.
+    let earlier = Query::exact(Some((id("line"), first.point.lsn)), b"a".into()).unwrap();
+    assert!(matches!(child.read(&earlier), Err(Error::Remote { code, .. }) if code == "scope"));
+    let beyond = Query::exact(Some((id("line"), anchor.lsn + 1)), b"a".into()).unwrap();
+    assert!(matches!(child.read(&beyond), Err(Error::Remote { code, .. }) if code == "scope"));
+    let unrelated = Query::exact(Some((id("elsewhere"), anchor.lsn)), b"a".into()).unwrap();
+    assert!(matches!(child.read(&unrelated), Err(Error::Remote { code, .. }) if code == "scope"));
+
+    // Reopen the new primary: the same ancestor point is still readable and
+    // child-timeline commits continue at the next LSN.
+    drop(child_service);
+    let restarted = Service::start("primary", &standby_dir, &[]);
+    let child = restarted.client();
+    let again = child
+        .read(&Query::exact(Some((id("line"), anchor.lsn)), b"a".into()).unwrap())
+        .unwrap();
+    assert_eq!(again.point, anchor);
+    let fourth = child.commit(&[set(b"d", b"more")]).unwrap();
+    assert_eq!(fourth.point.timeline, id("branch"));
+    assert_eq!(fourth.point.lsn, anchor.lsn + 2);
+    drop(restarted);
+    drop(main);
+
+    // Offline audit-reads against the promoted node reports inherited values,
+    // explicit unavailable points and counts only child-log journal reads.
+    fs::write(
+        &history,
+        format!(
+            "RW-HISTORY-QUERIES-v1\n\
+             anchor\tline\t{}\t61\n\
+             earlier\tline\t{}\t61\n\
+             foreign\telsewhere\t{}\t61\n\
+             childhead\tbranch\t{}\t63\n",
+            anchor.lsn, first.point.lsn, anchor.lsn, third.point.lsn
+        ),
+    )
+    .unwrap();
+    let audit = ok(&["audit-reads", "primary", path(&standby_dir), path(&history)]);
+    assert!(audit.contains("queries=4 journal_reads=1"), "{audit}");
+    assert!(
+        audit.contains(&format!(
+            "query=anchor key=61 point={} value=74776f",
+            anchor
+        )),
+        "{audit}"
+    );
+    assert!(
+        audit.contains("query=earlier key=61 unavailable="),
+        "{audit}"
+    );
+    assert!(
+        audit.contains("query=foreign key=61 unavailable="),
+        "{audit}"
+    );
+    assert!(
+        audit.contains(&format!(
+            "query=childhead key=63 point={} value=6368696c642d726f77",
+            third.point
+        )),
+        "{audit}"
+    );
+
+    // Offline read-disk serves the same ancestor anchor and rejects gaps.
+    let disk_read = ok(&[
+        "read-disk",
+        "primary",
+        path(&standby_dir),
+        "at",
+        "line",
+        &anchor.lsn.to_string(),
+        "key",
+        "61",
+    ]);
+    assert!(
+        disk_read.contains(&format!("point={anchor}")),
+        "{disk_read}"
+    );
+    assert!(disk_read.contains("61\t74776f"), "{disk_read}");
+    let gap = run(&[
+        "read-disk",
+        "primary",
+        path(&standby_dir),
+        "at",
+        "line",
+        &first.point.lsn.to_string(),
+        "key",
+        "61",
+    ]);
+    assert_eq!(gap.status.code(), Some(1));
+}
+
+#[test]
+fn ancestor_reads_fail_closed_when_the_archived_anchor_disagrees() {
+    let fixture = Fixture::new();
+    let source_dir = fixture.path("source");
+    let standby_dir = fixture.path("standby");
+    let seed_dir = fixture.path("seed");
+    let receipt = fixture.path("handoff.v1");
+    Primary::create(&source_dir, id("line")).unwrap();
+    let main = Service::start("primary", &source_dir, &[]);
+    let src = main.client();
+    src.commit(&[set(b"a", b"one")]).unwrap();
+    src.export_seed(&seed_dir, 1).unwrap();
+    let follower = FollowerId::new("tamper-reader").unwrap();
+    Standby::create(&standby_dir, follower.clone(), &seed_dir).unwrap();
+    let reader = Service::start("standby", &standby_dir, &[]);
+    let dst = reader.client();
+    let second = src.commit(&[set(b"a", b"two")]).unwrap();
+    let anchor = second.point.clone();
+    dst.sync_standby(main.address, WindowConfig::new(1).unwrap(), 1)
+        .unwrap();
+    drop(reader);
+    let grant = Handoff::new(anchor.clone(), follower, id("branch")).unwrap();
+    fs::write(&receipt, src.fence(&grant).unwrap().encode()).unwrap();
+    ok(&[
+        "promote",
+        path(&standby_dir),
+        &main.address.to_string(),
+        path(&receipt),
+    ]);
+    drop(main);
+
+    // Tamper with the archived base manifest checksum so it no longer closes
+    // over the inherited anchor; the ancestor read must surface corruption
+    // rather than return unverifiable rows.
+    let manifest = standby_dir.join("primary/base/manifest.v1");
+    let mut bytes = fs::read(&manifest).unwrap();
+    let checksum_row = bytes
+        .windows(8)
+        .position(|window| window == b"checksum")
+        .unwrap();
+    let digit = checksum_row + b"checksum\t".len();
+    bytes[digit] = if bytes[digit] == b'0' { b'1' } else { b'0' };
+    fs::write(&manifest, bytes).unwrap();
+    let broken = run(&[
+        "read-disk",
+        "primary",
+        path(&standby_dir),
+        "at",
+        "line",
+        &anchor.lsn.to_string(),
+        "key",
+        "61",
+    ]);
+    assert_eq!(broken.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&broken.stderr).contains("checksum"),
+        "{}",
+        String::from_utf8_lossy(&broken.stderr)
+    );
+    // The child timeline itself also refuses to open on the broken archive.
+    let latest = run(&[
+        "read-disk",
+        "primary",
+        path(&standby_dir),
+        "latest",
+        "key",
+        "61",
+    ]);
+    assert_eq!(latest.status.code(), Some(1));
 }

@@ -156,6 +156,59 @@ impl Primary {
         self.log.replay(base, lsn)
     }
 
+    /// Reads a history point on this primary's own timeline or on an ancestor
+    /// timeline inherited through the fork chain.
+    ///
+    /// A child primary retains only its fork anchor on each ancestor timeline:
+    /// its base image is the complete row set at that point, but it holds no
+    /// ancestor journal. Reads therefore succeed only at the exact anchor LSN,
+    /// and the point is cross-checked against both the lineage record and the
+    /// persisted base before any row is returned. Any other ancestor LSN is a
+    /// distinct, explicit scope failure rather than a misattributed row set.
+    pub fn history_at(&self, timeline: &TimelineId, lsn: Lsn) -> Result<Snapshot> {
+        if timeline == &self.lineage.timeline {
+            return self.snapshot_at(lsn);
+        }
+        let anchor = self.ancestor_anchor(timeline)?;
+        if lsn != anchor.lsn {
+            return Err(Error::Scope(format!(
+                "timeline {timeline} is inherited only at LSN {}; LSN {lsn} has no retained history",
+                anchor.lsn
+            )));
+        }
+        let base = seed::load(&self.root.join("base"))?;
+        // The archived image is the child-timeline fork base derived from the
+        // parent anchor. Re-deriving the lineage base proves the archived point
+        // still closes over the published parent anchor chain, and the seed
+        // load above proved its chunks and row digest, before the inherited
+        // rows are handed out under the parent timeline's identity.
+        if base.point != self.lineage.base() {
+            return Err(Error::Corrupt(
+                "archived base point disagrees with the published parent anchor".into(),
+            ));
+        }
+        Ok(Snapshot {
+            point: anchor,
+            rows: base.rows,
+        })
+    }
+
+    /// Returns the anchor inherited from `timeline` when it is a published
+    /// ancestor of this primary's timeline.
+    fn ancestor_anchor(&self, timeline: &TimelineId) -> Result<Point> {
+        match &self.lineage.parent {
+            Some(anchor) if &anchor.timeline == timeline => Ok(anchor.clone()),
+            Some(anchor) => Err(Error::Scope(format!(
+                "timeline {timeline} is not an ancestor of {} (parent is {})",
+                self.lineage.timeline, anchor.timeline
+            ))),
+            None => Err(Error::Scope(format!(
+                "timeline {timeline} is not an ancestor of {}",
+                self.lineage.timeline
+            ))),
+        }
+    }
+
     pub fn record_ack(&mut self, ack: Ack) -> Result<Ack> {
         ack.validate()?;
         self.log.verify(&ack.durable)?;

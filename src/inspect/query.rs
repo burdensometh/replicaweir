@@ -67,6 +67,24 @@ impl Query {
         self.read(latest)
     }
 
+    /// Like `read_from`, but the historical resolver also receives the queried
+    /// timeline so a forked primary can serve an inherited ancestor point.
+    pub fn read_history(
+        &self,
+        latest: &Snapshot,
+        historical: impl FnOnce(&TimelineId, Lsn) -> Result<Snapshot>,
+    ) -> Result<ReadResult> {
+        if let Some((timeline, lsn)) = self.at() {
+            if timeline != &latest.point.timeline {
+                return self.read(&historical(timeline, lsn)?);
+            }
+            if lsn != latest.point.lsn {
+                return self.read(&historical(timeline, lsn)?);
+            }
+        }
+        self.read(latest)
+    }
+
     fn accepts(&self, key: &[u8]) -> bool {
         self.lower
             .as_ref()

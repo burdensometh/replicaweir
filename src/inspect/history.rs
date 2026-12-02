@@ -113,16 +113,24 @@ pub fn audit_history(
             audit(
                 queries,
                 node.snapshot(),
-                |lsn| node.snapshot_at(lsn),
+                |timeline, lsn| node.history_at(timeline, lsn),
                 || node.journal_reads(),
             )
         }
         ArchiveKind::Standby => {
             let node = Standby::open(root)?;
+            let own = node.snapshot().point.timeline.clone();
             audit(
                 queries,
                 node.snapshot(),
-                |lsn| node.snapshot_at(lsn),
+                |timeline, lsn| {
+                    if timeline != &own {
+                        return Err(Error::Scope(format!(
+                            "standby retained only timeline {own}; {timeline} is not readable"
+                        )));
+                    }
+                    node.snapshot_at(lsn)
+                },
                 || node.journal_reads(),
             )
         }
@@ -132,7 +140,7 @@ pub fn audit_history(
 fn audit(
     queries: &[HistoryQuery],
     current: &Snapshot,
-    mut historical: impl FnMut(Lsn) -> Result<Snapshot>,
+    mut historical: impl FnMut(&TimelineId, Lsn) -> Result<Snapshot>,
     reads: impl Fn() -> u64,
 ) -> Result<HistoryAudit> {
     let start = reads();
@@ -140,11 +148,12 @@ fn audit(
         .iter()
         .map(|spec| {
             let query = Query::exact(Some((spec.timeline.clone(), spec.lsn)), spec.key.clone())?;
-            let result = match query.read_from(current, |lsn| historical(lsn)) {
-                Ok(result) => Observation::Read(result),
-                Err(Error::Scope(reason)) => Observation::Unavailable(reason),
-                Err(error) => return Err(error),
-            };
+            let result =
+                match query.read_history(current, |timeline, lsn| historical(timeline, lsn)) {
+                    Ok(result) => Observation::Read(result),
+                    Err(Error::Scope(reason)) => Observation::Unavailable(reason),
+                    Err(error) => return Err(error),
+                };
             Ok(HistoryAnswer {
                 label: spec.label.clone(),
                 key: spec.key.clone(),

@@ -101,6 +101,13 @@ def demo(binary, root):
         assert f"parent={':'.join(tip)}" in run(binary, "primary-status", new_main.address)
         assert point_fields(run(binary, "commit", new_main.address, "put", "66", "6272616e6368"))[:2] == ["child-v1", "4"]
         assert "66\t6272616e6368" in run(binary, "read", new_main.address, "latest", "key", "66")
+        # The inherited parent fork anchor stays readable on its own timeline,
+        # while the same LSN on the child timeline is the distinct fork base.
+        ancestor = run(binary, "read", new_main.address, "at", tip[0], tip[1], "key", "6100")
+        assert f"point={':'.join(tip)}" in ancestor and "6100\t5500" in ancestor
+        same_lsn = run(binary, "read", new_main.address, "at", "child-v1", tip[1], "key", "6100")
+        assert "point=child-v1:" in same_lsn and "6100\t5500" in same_lsn
+        run(binary, "read", new_main.address, "at", tip[0], "1", "key", "6100", expect=1)
 
         main.close()
         main = None

@@ -256,7 +256,9 @@ pub fn dispatch(values: &[String]) -> Result<()> {
             match kind {
                 "primary" => {
                     let node = Primary::open(&timeline::primary_path(root)?)?;
-                    read(&query.read_from(node.snapshot(), |lsn| node.snapshot_at(lsn))?)
+                    read(&query.read_history(node.snapshot(), |timeline, lsn| {
+                        node.history_at(timeline, lsn)
+                    })?)
                 }
                 "standby" => {
                     let node = Standby::open(root)?;
