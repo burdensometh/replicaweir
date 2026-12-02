@@ -293,3 +293,95 @@ fn explicit_origin_and_window_cutoff_survive_connection_reopen() {
         [b]
     );
 }
+
+#[test]
+fn reclamation_preserves_disconnected_receipts_and_requests_bootstrap() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source");
+    let seed = fixture.path("seed");
+    let live = fixture.path("live");
+    let stale = fixture.path("stale");
+    Primary::create(&source, id("floor")).unwrap();
+    let server = Service::start("primary", &source, &[]);
+    let src = server.client();
+    for value in [b"1".as_slice(), b"2".as_slice(), b"3".as_slice()] {
+        src.commit(&[set(b"a", value)]).unwrap();
+    }
+    src.export_seed(&seed, 1).unwrap();
+    let follower = FollowerId::new("live-reader").unwrap();
+    Standby::create(&live, follower.clone(), &seed).unwrap();
+    src.admit(&follower).unwrap();
+    let reader = Service::start("standby", &live, &[]);
+    ok(&[
+        "follow",
+        &reader.address.to_string(),
+        &server.address.to_string(),
+        "2",
+        "2",
+        "5",
+        "0",
+    ]);
+    assert_eq!(src.reclaim().unwrap().floor.lsn, 3);
+
+    // A second managed follower with no receipt counts as the current floor,
+    // so admitting it does not move the floor back, and the source can still
+    // reclaim up to the reporting reader's point.
+    let late = FollowerId::new("late-reader").unwrap();
+    Standby::create(&stale, late.clone(), &seed).unwrap();
+    src.admit(&late).unwrap();
+    src.commit(&[set(b"b", b"x")]).unwrap();
+    src.commit(&[set(b"b", b"y")]).unwrap();
+    assert_eq!(src.reclaim().unwrap().floor.lsn, 3);
+    // The late reader's seed base is the floor, so it continues incrementally.
+    ok(&[
+        "pull-disk",
+        path(&stale),
+        &server.address.to_string(),
+        "2",
+        "2",
+    ]);
+    assert_eq!(Standby::open(&stale).unwrap().progress().applied.lsn, 5);
+
+    // Bring the live reader to the head again so both readers report 5.
+    ok(&[
+        "follow",
+        &reader.address.to_string(),
+        &server.address.to_string(),
+        "2",
+        "2",
+        "5",
+        "0",
+    ]);
+    assert_eq!(src.reclaim().unwrap().floor.lsn, 5);
+    let old = fixture.path("old");
+    let behind = FollowerId::new("behind-reader").unwrap();
+    Standby::create(&old, behind.clone(), &seed).unwrap();
+    src.admit(&behind).unwrap();
+    let refused = run(&[
+        "pull-disk",
+        path(&old),
+        &server.address.to_string(),
+        "2",
+        "2",
+    ]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("rebootstrap"));
+    ok(&["rebootstrap-disk", path(&old), &server.address.to_string()]);
+    ok(&[
+        "pull-disk",
+        path(&old),
+        &server.address.to_string(),
+        "2",
+        "2",
+    ]);
+
+    drop(reader);
+    drop(server);
+    // Restart the source: the floor and the disconnected readers' receipts are
+    // both remembered, so a late no-receipt follower cannot push it backwards.
+    let restarted = Service::start("primary", &source, &[]);
+    let src = restarted.client();
+    assert_eq!(src.retention().unwrap().floor.lsn, 5);
+    src.commit(&[set(b"c", b"z")]).unwrap();
+    assert_eq!(src.reclaim().unwrap().floor.lsn, 5);
+}

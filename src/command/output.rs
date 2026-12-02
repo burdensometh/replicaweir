@@ -2,7 +2,7 @@ use replicaweir::{
     codec,
     inspect::ReadResult,
     model::Batch,
-    primary::{PrimaryStatus, ack::Ack},
+    primary::{PrimaryStatus, ack::Ack, retention::Retention},
     standby::Progress,
     timeline::{Handoff, Role},
     transport::SyncReport,
@@ -56,6 +56,16 @@ pub fn handoff(grant: &Handoff) -> String {
         "follower={} anchor={} child={}",
         grant.follower, grant.anchor, grant.child
     )
+}
+
+pub fn retention(record: &Retention) -> String {
+    let followers = record
+        .followers
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("floor={} followers={followers}", record.floor)
 }
 
 pub fn role(role: &Role) -> String {

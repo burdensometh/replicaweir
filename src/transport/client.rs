@@ -7,7 +7,7 @@ use crate::{
     Error, Result, codec,
     inspect::{Page, PageRequest, Query, ReadResult},
     model::{Batch, Lsn, MAX_BATCH_BYTES, Mutation, Point},
-    primary::{PrimaryStatus, ack::Ack},
+    primary::{PrimaryStatus, ack::Ack, retention::Retention},
     seed,
     standby::Progress,
     timeline::{FollowerId, Handoff},
@@ -156,22 +156,56 @@ impl Client {
 
     pub fn export_seed(self, destination: &Path, chunk_rows: usize) -> Result<seed::Manifest> {
         let mut stream = self.start("seed", &format!("{chunk_rows}\n"))?;
-        let reply = wire::reply(&mut stream)?;
+        self.store_seed(&mut stream, destination)
+    }
+
+    /// Fetch a seed of the source's current retained floor. Used to recover a
+    /// follower whose cursor fell below the floor.
+    pub fn export_bootstrap_seed(
+        self,
+        destination: &Path,
+        chunk_rows: usize,
+    ) -> Result<seed::Manifest> {
+        let mut stream = self.start("bootstrap-seed", &format!("{chunk_rows}\n"))?;
+        self.store_seed(&mut stream, destination)
+    }
+
+    fn store_seed(self, stream: &mut TcpStream, destination: &Path) -> Result<seed::Manifest> {
+        let reply = wire::reply(stream)?;
         if reply.kind != "seed" || reply.parts == 0 {
             return Err(Error::Corrupt("missing seed reply".into()));
         }
-        let manifest =
-            seed::Manifest::decode(&wire::receive(&mut stream, seed::MAX_MANIFEST_BYTES)?)?;
+        let manifest = seed::Manifest::decode(&wire::receive(stream, seed::MAX_MANIFEST_BYTES)?)?;
         if reply.parts != manifest.chunks.len() + 1 {
             return Err(Error::Corrupt("wrong seed reply length".into()));
         }
         let chunks = manifest
             .chunks
             .iter()
-            .map(|info| wire::receive(&mut stream, info.bytes))
+            .map(|info| wire::receive(stream, info.bytes))
             .collect::<Result<Vec<_>>>()?;
         seed::store(destination, &manifest, &chunks)?;
         Ok(manifest)
+    }
+
+    /// Read the source's durable retention promise.
+    pub fn retention(self) -> Result<Retention> {
+        types::decode_retention(&self.request("retention", "", "retention", 8192)?)
+    }
+
+    /// Ask the source to include a follower among the managed set.
+    pub fn admit(self, follower: &FollowerId) -> Result<Retention> {
+        types::decode_retention(&self.request(
+            "admit",
+            &format!("{follower}\n"),
+            "retention",
+            8192,
+        )?)
+    }
+
+    /// Ask the source to advance and apply its retention floor.
+    pub fn reclaim(self) -> Result<Retention> {
+        types::decode_retention(&self.request("reclaim", "", "retention", 8192)?)
     }
 
     pub fn fence(self, grant: &Handoff) -> Result<Handoff> {

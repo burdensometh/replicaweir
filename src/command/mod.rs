@@ -43,8 +43,12 @@ const HELP: &str = "ReplicaWeir v1 local database replication
   window-disk ROOT TIMELINE LSN CHAIN THROUGH ENTRIES
   sync STANDBY_ADDRESS PRIMARY_ADDRESS ENTRIES_OR_CONFIG APPLY_LIMIT
   apply STANDBY_ADDRESS LIMIT
+  admit ADDRESS FOLLOWER
+  retention ADDRESS
+  reclaim ADDRESS
   pull-disk ROOT PRIMARY_ADDRESS ENTRIES_OR_CONFIG APPLY_LIMIT [FAULT_STAGE]
   apply-disk ROOT LIMIT [FAULT_STAGE]
+  rebootstrap-disk ROOT PRIMARY_ADDRESS [FAULT_STAGE]
   read-disk KIND ROOT [latest | at TIMELINE LSN] [all | key HEX | range LOWER UPPER LIMIT]
   lag PRIMARY_ADDRESS STANDBY_ADDRESS
   follow STANDBY_ADDRESS PRIMARY_ADDRESS ENTRIES_OR_CONFIG APPLY_LIMIT ROUNDS PAUSE_MS
@@ -211,6 +215,36 @@ pub fn dispatch(values: &[String]) -> Result<()> {
             let apply_limit = args.number("apply limit")?;
             args.finish()?;
             sync(&replica.sync_standby(source, credit, apply_limit)?)
+        }
+        "admit" => {
+            let client = args.client()?;
+            let follower = FollowerId::new(args.take("follower")?)?;
+            args.finish()?;
+            retention(&client.admit(&follower)?)
+        }
+        "retention" => {
+            let client = args.client()?;
+            args.finish()?;
+            retention(&client.retention()?)
+        }
+        "reclaim" => {
+            let client = args.client()?;
+            args.finish()?;
+            retention(&client.reclaim()?)
+        }
+        "rebootstrap-disk" => {
+            let root = args.path("standby root")?;
+            let source = args.client()?;
+            let mut fault = args.fault(&[Stage::AfterReceive])?;
+            args.finish()?;
+            let mut standby = Standby::open(root)?;
+            let updated = transport::bootstrap_once(
+                source,
+                &mut standby,
+                &root.join(".rebootstrap-seed"),
+                &mut fault,
+            )?;
+            progress(&updated)
         }
         "apply" => {
             let replica = args.client()?;

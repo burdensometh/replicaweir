@@ -118,6 +118,11 @@ pub fn follow_with_wait(
                 // Keep the last verified position; synchronize uses the replica's
                 // actual current receipt and retries the cumulative ACK.
             }
+            Err(error @ Error::Rebootstrap(_)) => {
+                // The replica's cursor is below the source's retained floor.
+                // Follow cannot recover silently: the operator must bootstrap.
+                return Err(error);
+            }
             Err(error) => return Err(error),
         }
         if round < options.rounds && !options.pause.is_zero() {

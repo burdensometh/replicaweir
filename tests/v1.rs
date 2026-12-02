@@ -262,3 +262,132 @@ fn writer_lock_excludes_second_owner_and_releases_after_drop() {
     drop(main);
     assert!(Primary::open(&source).is_ok());
 }
+
+fn committed(main: &mut Primary, key: &[u8], value: &[u8]) -> Point {
+    main.commit(vec![put(key, value)]).unwrap().point
+}
+
+#[test]
+fn retention_floor_follows_managed_receipts_and_survives_restart() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source");
+    let package = fixture.path("seed");
+    let replica = fixture.path("replica");
+    Primary::create(&source, id("keep")).unwrap();
+    let mut main = Primary::open(&source).unwrap();
+    let one = committed(&mut main, b"a", b"1");
+    let two = committed(&mut main, b"a", b"2");
+    seed::write(&package, main.snapshot(), 2).unwrap();
+    committed(&mut main, b"a", b"3");
+    let follower = FollowerId::new("keeper").unwrap();
+    Standby::create(&replica, follower.clone(), &package).unwrap();
+    main.admit(follower.clone()).unwrap();
+    // With no receipt the follower counts as the current floor, which is still
+    // the origin, so nothing is reclaimed.
+    assert_eq!(main.reclaim().unwrap().floor, Point::origin(id("keep")));
+    assert_eq!(main.status().base, Point::origin(id("keep")));
+
+    let mut node = Standby::open(&replica).unwrap();
+    // Advance the standby to the head and report a durable receipt.
+    for lsn in 3..=3 {
+        let record = main.batch(lsn).unwrap();
+        node.receive(&record).unwrap();
+    }
+    node.apply(1, &mut Fault::default()).unwrap();
+    main.record_ack(node.progress().ack()).unwrap();
+    let retention = main.reclaim().unwrap();
+    assert_eq!(retention.floor, main.status().head);
+    assert_eq!(main.status().base, main.status().head);
+    assert_eq!(main.point(retention.floor.lsn).unwrap(), &retention.floor);
+    // Reclaiming to the head leaves no batch records; the floor lives in the
+    // checkpoint seed.
+    let wal = source.join("wal");
+    assert_eq!(fs::read_dir(&wal).unwrap().count(), 0);
+
+    drop(node);
+    drop(main);
+    // Restart replays from the checkpoint and retains the floor.
+    let mut main = Primary::open(&source).unwrap();
+    assert_eq!(main.retention().floor, retention.floor);
+    assert_eq!(main.snapshot().point, retention.floor);
+    let next = committed(&mut main, b"a", b"4");
+    assert_eq!(main.snapshot().rows[b"a".as_slice()], b"4");
+    assert_eq!(next.lsn, 4);
+    assert_eq!(main.retention().followers, [follower].into_iter().collect());
+    // A late follower that never reported cannot move the floor back.
+    assert_eq!(main.reclaim().unwrap().floor, retention.floor);
+    let _ = (one, two);
+}
+
+#[test]
+fn disconnected_managed_follower_holds_the_floor_across_restart() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source");
+    let package = fixture.path("seed");
+    let replica = fixture.path("replica");
+    Primary::create(&source, id("hold")).unwrap();
+    let mut main = Primary::open(&source).unwrap();
+    committed(&mut main, b"a", b"1");
+    let at_two = committed(&mut main, b"a", b"2");
+    seed::write(&package, main.snapshot(), 2).unwrap();
+    let follower = FollowerId::new("absent").unwrap();
+    Standby::create(&replica, follower.clone(), &package).unwrap();
+    main.admit(follower.clone()).unwrap();
+    let mut node = Standby::open(&replica).unwrap();
+    // The seed is already at 2; a single report at that point is the receipt.
+    node.apply(1, &mut Fault::default()).unwrap();
+    main.record_ack(node.progress().ack()).unwrap();
+    // The follower is now durable through 2 but offline and not yet applied
+    // through 2; its durable receipt is what governs the floor.
+    assert_eq!(node.progress().durable, at_two);
+    let retention = main.reclaim().unwrap();
+    assert_eq!(retention.floor, at_two);
+
+    drop(node);
+    drop(main);
+    let mut main = Primary::open(&source).unwrap();
+    // More history accrues while the follower is disconnected.
+    for value in [b"3".as_slice(), b"4".as_slice(), b"5".as_slice()] {
+        committed(&mut main, b"b", value);
+    }
+    // Its last receipt still pins the floor.
+    assert_eq!(main.reclaim().unwrap().floor, at_two);
+    assert_eq!(main.retention().followers, [follower].into_iter().collect());
+}
+
+#[test]
+fn cursor_below_floor_needs_bootstrap_and_floor_continues() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source");
+    let package = fixture.path("seed");
+    let replica = fixture.path("replica");
+    Primary::create(&source, id("cursor")).unwrap();
+    let mut main = Primary::open(&source).unwrap();
+    for value in [b"1".as_slice(), b"2".as_slice(), b"3".as_slice()] {
+        committed(&mut main, b"a", value);
+    }
+    seed::write(&package, main.snapshot(), 2).unwrap();
+    committed(&mut main, b"a", b"4");
+    let follower = FollowerId::new("behind").unwrap();
+    Standby::create(&replica, follower.clone(), &package).unwrap();
+    let mut node = Standby::open(&replica).unwrap();
+    main.admit(follower).unwrap();
+    node.receive(&main.batch(4).unwrap()).unwrap();
+    node.apply(1, &mut Fault::default()).unwrap();
+    main.record_ack(node.progress().ack()).unwrap();
+    for _ in 0..3 {
+        committed(&mut main, b"b", b"x");
+    }
+    let floor = main.reclaim().unwrap().floor;
+    assert_eq!(floor.lsn, 4);
+    // A cursor exactly at the floor remains usable: a window starting there is
+    // valid and the source can still commit.
+    assert!(main.window(&floor, main.status().head.lsn, 2).is_ok());
+    assert!(main.commit(vec![put(b"c", b"y")]).is_ok());
+    // A cursor below the floor is refused; the transport layer maps this to a
+    // re-bootstrap request.
+    let origin = Point::origin(id("cursor"));
+    assert!(matches!(main.window(&origin, 4, 2), Err(Error::Scope(_))));
+    // The base seed now reflects the floor.
+    assert_eq!(main.snapshot_at(floor.lsn).unwrap().point, floor);
+}

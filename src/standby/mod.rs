@@ -75,6 +75,7 @@ impl Standby {
 
     pub fn open(root: &Path) -> Result<Self> {
         let lock = disk::WriterLock::acquire(root)?;
+        recover_rebootstrap(root)?;
         let follower = read_id(root)?;
         let base = seed::load(&root.join("base"))?;
         let inbox = Journal::open(&root.join("inbox"), &base.point)?;
@@ -141,7 +142,7 @@ impl Standby {
         self.inbox.read_count()
     }
 
-    fn require_replica(&self) -> Result<()> {
+    pub(crate) fn require_replica(&self) -> Result<()> {
         if self.requires_reopen {
             return Err(Error::Conflict(
                 "replica needs to reopen after a storage error".into(),
@@ -220,6 +221,56 @@ impl Standby {
         Ok(())
     }
 
+    /// Reset the incremental frontier at `checkpoint`. A standby whose cursor
+    /// fell below the source's retained floor cannot continue from its old
+    /// inbox; the caller has already delivered a fresh seed and a checkpoint
+    /// snapshot at that point. The old base and inbox are replaced, and the
+    /// applied frontier is pinned to the checkpoint in the same step.
+    ///
+    /// The operation writes a durable intent record naming the checkpoint
+    /// before moving anything. `open` finishes or discards the intent, so a
+    /// crash mid-swap leaves a node that can still reopen.
+    pub fn rebootstrap(&mut self, checkpoint: &Snapshot) -> Result<Progress> {
+        self.require_replica()?;
+        checkpoint
+            .point
+            .require_timeline(&self.base.point.timeline)?;
+        if checkpoint.point.lsn < self.inbox.base().lsn {
+            return Err(Error::Conflict(
+                "re-bootstrap point precedes the current base".into(),
+            ));
+        }
+        if checkpoint.point.lsn < self.applied.point.lsn {
+            return Err(Error::Conflict(
+                "re-bootstrap point precedes the applied frontier".into(),
+            ));
+        }
+        let staged = self.root.join("rebootstrap");
+        let incoming = staged.join("incoming");
+        if staged.exists() {
+            discard_path(&staged)?;
+        }
+        disk::make_dir(&staged)?;
+        disk::stage_directory(&incoming, |stage| {
+            seed::write(&stage.join("base"), checkpoint, seed::DEFAULT_CHUNK_ROWS)?;
+            Journal::create(&stage.join("inbox"))
+        })?;
+        // The intent names the checkpoint so recovery can validate a resumed
+        // install and the applied record written at the end.
+        let intent = Applied {
+            point: checkpoint.point.clone(),
+            changed_ms: model::epoch_ms(),
+        };
+        let bytes = intent.encode();
+        disk::publish(&staged.join("intent.v1"), &bytes)?;
+        finish_rebootstrap(&self.root, &incoming)?;
+        self.base = checkpoint.clone();
+        self.current = checkpoint.clone();
+        self.applied = intent;
+        self.inbox = Journal::open(&self.root.join("inbox"), &checkpoint.point)?;
+        Ok(self.progress())
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -236,4 +287,208 @@ fn read_id(root: &Path) -> Result<FollowerId> {
     let follower = FollowerId::new(lines.take()?)?;
     lines.finish()?;
     Ok(follower)
+}
+
+fn discard_path(path: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    // Directories are removed recursively, so a file target is removed plainly.
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+const REBOOTSTRAP: &str = "rebootstrap";
+const REBOOTSTRAP_INTENT: &str = "intent.v1";
+
+fn finish_rebootstrap(root: &Path, incoming: &Path) -> Result<()> {
+    let intent = Applied::read_intent(&root.join(REBOOTSTRAP).join(REBOOTSTRAP_INTENT))?;
+    for name in ["base", "inbox"] {
+        let current = root.join(name);
+        let replacement = incoming.join(name);
+        let retired = root.join(format!(".old-{name}"));
+        if retired.exists() {
+            discard_path(&retired)?;
+        }
+        // If the swap already happened for this name, `replacement` is gone and
+        // `current` is the new tree. Otherwise move it into place.
+        if replacement.exists() {
+            std::fs::rename(&current, &retired)?;
+            disk::sync_dir(root)?;
+            std::fs::rename(&replacement, &current)?;
+            disk::sync_dir(root)?;
+            discard_path(&retired)?;
+        }
+    }
+    // Publish the applied frontier before removing the intent, so a crash here
+    // leaves an intent record that recovery can still finish from.
+    intent.publish(root)?;
+    discard_path(&root.join(REBOOTSTRAP))?;
+    disk::sync_dir(root)
+}
+
+/// Complete or discard a rebootstrap that was interrupted before it finished.
+fn recover_rebootstrap(root: &Path) -> Result<()> {
+    let staged = root.join(REBOOTSTRAP);
+    if !staged.exists() {
+        discard_path(&root.join(".old-base"))?;
+        return discard_path(&root.join(".old-inbox"));
+    }
+    // `intent.v1` is written only after the incoming trees are fully staged and
+    // before any swap begins. Without it, no swap has started and the staging
+    // directory can be discarded.
+    if !staged.join(REBOOTSTRAP_INTENT).exists() {
+        return discard_path(&staged);
+    }
+    let incoming = staged.join("incoming");
+    // Even when both trees were already moved into place, `intent.v1` remains
+    // under `staged`; finishing publishes the applied record exactly once.
+    finish_rebootstrap(root, &incoming)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Mutation, TimelineId};
+    use std::fs;
+
+    fn temp_root(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "replicaweir-standby-unit-{}-{label}",
+            std::process::id()
+        ));
+        if root.exists() {
+            fs::remove_dir_all(&root).unwrap();
+        }
+        root
+    }
+
+    fn put(key: &[u8], value: &[u8]) -> Mutation {
+        Mutation::Put(key.to_vec(), value.to_vec())
+    }
+
+    #[test]
+    fn rebootstrap_resets_frontier_to_the_checkpoint() {
+        let timeline = TimelineId::new("r").unwrap();
+        let origin = Point::origin(timeline.clone());
+        let first = Batch::new(&origin, 0, vec![put(b"a", b"v")]).unwrap();
+        let second = Batch::new(&first.point, 0, vec![put(b"b", b"v")]).unwrap();
+        let mut head = crate::model::Snapshot::empty(timeline);
+        head.advance(&first).unwrap();
+        head.advance(&second).unwrap();
+
+        let seed_dir = temp_root("seed");
+        seed::write(
+            &seed_dir,
+            &crate::model::Snapshot::empty(crate::model::TimelineId::new("r").unwrap()),
+            4,
+        )
+        .unwrap();
+        let root = temp_root("node");
+        Standby::create(&root, FollowerId::new("unit-reader").unwrap(), &seed_dir).unwrap();
+        let mut node = Standby::open(&root).unwrap();
+        node.receive(&first).unwrap();
+        node.receive(&second).unwrap();
+        node.apply(2, &mut Fault::default()).unwrap();
+        assert_eq!(node.progress().applied.lsn, 2);
+        let progress = node.rebootstrap(&head).unwrap();
+        assert_eq!(progress.applied, head.point);
+        assert_eq!(progress.durable, head.point);
+        assert_eq!(progress.base, head.point);
+        drop(node);
+        let reopened = Standby::open(&root).unwrap();
+        assert_eq!(reopened.progress().applied, head.point);
+        assert_eq!(reopened.snapshot().rows, head.rows);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&seed_dir);
+    }
+
+    #[test]
+    fn interrupted_rebootstrap_recovers_on_open() {
+        let root = temp_root("recover");
+        let seed_dir = temp_root("recover-seed");
+        let timeline = TimelineId::new("x").unwrap();
+        let origin = Point::origin(timeline.clone());
+        let batch = Batch::new(&origin, 0, vec![put(b"a", b"1")]).unwrap();
+        let mut head = crate::model::Snapshot::empty(timeline);
+        head.advance(&batch).unwrap();
+        seed::write(
+            &seed_dir,
+            &crate::model::Snapshot::empty(crate::model::TimelineId::new("x").unwrap()),
+            4,
+        )
+        .unwrap();
+        Standby::create(&root, FollowerId::new("u").unwrap(), &seed_dir).unwrap();
+        drop(Standby::open(&root).unwrap());
+
+        // Simulate a crash after the intent is durable and the old `base` was
+        // retired, but before the replacement trees were moved in.
+        let staged = root.join(REBOOTSTRAP);
+        fs::create_dir(&staged).unwrap();
+        let incoming = staged.join("incoming");
+        fs::create_dir(&incoming).unwrap();
+        seed::write(&incoming.join("base"), &head, 4).unwrap();
+        Journal::create(&incoming.join("inbox")).unwrap();
+        let intent = Applied {
+            point: head.point.clone(),
+            changed_ms: 7,
+        };
+        disk::publish(&staged.join(REBOOTSTRAP_INTENT), &intent.encode()).unwrap();
+
+        let recovered = Standby::open(&root).unwrap();
+        assert_eq!(recovered.progress().applied, head.point);
+        assert_eq!(recovered.progress().base, head.point);
+        assert_eq!(recovered.progress().last_applied_ms, 7);
+        assert!(!staged.exists());
+        assert!(!root.join(".old-base").exists());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&seed_dir);
+    }
+
+    #[test]
+    fn interrupted_rebootstrap_mid_swap_recovers_on_open() {
+        let root = temp_root("mid");
+        let seed_dir = temp_root("mid-seed");
+        let timeline = TimelineId::new("m").unwrap();
+        let origin = Point::origin(timeline.clone());
+        let batch = Batch::new(&origin, 0, vec![put(b"a", b"1")]).unwrap();
+        let mut head = crate::model::Snapshot::empty(timeline);
+        head.advance(&batch).unwrap();
+        seed::write(
+            &seed_dir,
+            &crate::model::Snapshot::empty(crate::model::TimelineId::new("m").unwrap()),
+            4,
+        )
+        .unwrap();
+        Standby::create(&root, FollowerId::new("m").unwrap(), &seed_dir).unwrap();
+        drop(Standby::open(&root).unwrap());
+
+        let staged = root.join(REBOOTSTRAP);
+        fs::create_dir(&staged).unwrap();
+        let incoming = staged.join("incoming");
+        fs::create_dir(&incoming).unwrap();
+        seed::write(&incoming.join("base"), &head, 4).unwrap();
+        Journal::create(&incoming.join("inbox")).unwrap();
+        let intent = Applied {
+            point: head.point.clone(),
+            changed_ms: 11,
+        };
+        disk::publish(&staged.join(REBOOTSTRAP_INTENT), &intent.encode()).unwrap();
+        // Crash after `base` was moved into place but before `inbox` was.
+        fs::rename(root.join("base"), root.join(".old-base")).unwrap();
+        fs::rename(incoming.join("base"), root.join("base")).unwrap();
+
+        let recovered = Standby::open(&root).unwrap();
+        assert_eq!(recovered.progress().applied, head.point);
+        assert_eq!(recovered.progress().last_applied_ms, 11);
+        assert_eq!(recovered.snapshot().rows, head.rows);
+        assert!(!staged.exists());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&seed_dir);
+    }
 }

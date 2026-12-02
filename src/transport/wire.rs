@@ -98,10 +98,16 @@ pub fn reply(input: &mut impl Read) -> Result<Reply> {
             kind: kind.into(),
             parts: codec::number(value, "reply parts")?,
         }),
-        "error" => Err(Error::Remote {
-            code: kind.into(),
-            message: utf8(value)?,
-        }),
+        "error" => {
+            let message = utf8(value)?;
+            if kind == "rebootstrap" {
+                return Err(Error::Rebootstrap(message));
+            }
+            Err(Error::Remote {
+                code: kind.into(),
+                message,
+            })
+        }
         _ => Err(Error::Corrupt("invalid reply status".into())),
     }
 }
@@ -141,6 +147,12 @@ pub enum Request {
     Seed {
         chunk_rows: usize,
     },
+    BootstrapSeed {
+        chunk_rows: usize,
+    },
+    Admit(FollowerId),
+    Reclaim,
+    Retention,
     Fence(crate::timeline::Handoff),
     HandoffStatus,
     Read(crate::inspect::Query),
@@ -187,6 +199,12 @@ pub fn read_request(input: &mut impl Read) -> Result<Request> {
         "seed" => Request::Seed {
             chunk_rows: codec::number(lines.take()?, "chunk rows")?,
         },
+        "bootstrap-seed" => Request::BootstrapSeed {
+            chunk_rows: codec::number(lines.take()?, "chunk rows")?,
+        },
+        "admit" => Request::Admit(FollowerId::new(lines.take()?)?),
+        "reclaim" => Request::Reclaim,
+        "retention" => Request::Retention,
         "fence" => Request::Fence(Handoff::decode(&codec::unhex(lines.take()?)?)?),
         "handoff-status" => Request::HandoffStatus,
         "read" => {

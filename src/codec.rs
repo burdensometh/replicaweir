@@ -100,6 +100,10 @@ impl<'a> Lines<'a> {
             .ok_or_else(|| Error::Corrupt("unexpected end of record".into()))
     }
 
+    pub fn next_optional(&mut self) -> Option<&'a str> {
+        self.lines.next()
+    }
+
     pub fn row<const N: usize>(&mut self) -> Result<[&'a str; N]> {
         fields(self.take()?)
     }

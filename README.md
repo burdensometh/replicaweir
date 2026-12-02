@@ -54,6 +54,16 @@ $RW follow 127.0.0.1:8201 127.0.0.1:8200 var/entries.v1 2 10 25
 
 Offline `audit-reads KIND ROOT HISTORY_QUERY_FILE` accepts a header of `RW-HISTORY-QUERIES-v1`, followed by tab-separated label, timeline, LSN, and hex key. It reports each requested value or an unavailable point and counts journal file reads made for the queries.
 
+## Log reclamation
+
+A source can drop old batches on behalf of its managed followers. The retention floor is the oldest point a follower may still use as an incremental cursor. `admit ADDRESS FOLLOWER` registers a managed follower. `retention ADDRESS` prints the durable floor and the managed set. `reclaim ADDRESS` advances and persists the floor, writes a checkpoint seed for the new floor, and deletes every batch at or below it.
+
+The floor is the minimum durable receipt among the managed followers. A managed follower that has no receipt yet counts as the current floor, so admitting one holds reclamation at the current floor without ever moving it backwards. Because the managed set and the floor live in the checksummed `retention.v1` record, a source restarted after a follower disconnects still remembers that follower's receipt and will not reclaim past it.
+
+A cursor exactly at the floor keeps following incrementally: the source serves a window starting there and accepts new commits. A cursor below the floor is answered with a `rebootstrap` error. The offline `rebootstrap-disk ROOT PRIMARY_ADDRESS [FAULT_STAGE]` command fetches a fresh seed at the floor, installs it over the standby's base and inbox, and resets its applied frontier; a subsequent `pull-disk` continues from the floor. `follow` does not recover automatically and returns the `rebootstrap` error to the operator.
+
+`reclaim` writes the checkpoint first, then the floor record, then deletes the batches, so a crash leaves either the old floor or the new one, never a partial mix. Leftover files from an interrupted deletion are ignored on open and cleared by the next reclaim.
+
 ## Planned handoff
 
 Read the current source point from `primary-status`. Sync and apply the standby until its cumulative durable and applied ACKs equal that exact point. Stop the standby service. Keep the source available to answer the fence and its verification.
@@ -72,4 +82,4 @@ The v1 formats are written and read during normal operation. Primary and standby
 
 The offline `pull-disk` command supports `before-send`, `after-receive`, `after-apply`, `before-ack` and `after-ack`. `apply-disk` supports `after-apply`. `promote` supports `after-intent`, `after-primary` and `after-role`. Each enabled fault terminates that invocation with 75 at the named boundary. These commands require an idle standby directory. A source started with `drop-ack-reply-once` records its first successful ACK and closes that connection before returning the reply.
 
-The listener is loopback-only and assumes trusted processes on an isolated host. Timeline and follower IDs are operator assigned and must be unique in the deployment. Integrity hashes detect record and chain mismatches. User authentication, consensus election, forced failover, and automatic source discovery are outside the service boundary. A source keeps its full v1 history.
+The listener is loopback-only and assumes trusted processes on an isolated host. Timeline and follower IDs are operator assigned and must be unique in the deployment. Integrity hashes detect record and chain mismatches. User authentication, consensus election, forced failover, and automatic source discovery are outside the service boundary. `reclaim` bounds how much v1 history a source keeps.

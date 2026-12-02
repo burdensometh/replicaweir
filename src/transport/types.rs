@@ -2,7 +2,7 @@ use crate::{
     Error, Result,
     codec::{self, Lines},
     model::{self, Lsn, Point},
-    primary::PrimaryStatus,
+    primary::{PrimaryStatus, retention::Retention},
     standby::Progress,
     timeline::{FollowerId, Lineage, Role},
 };
@@ -38,7 +38,8 @@ pub fn decode_primary(bytes: &[u8]) -> Result<PrimaryStatus> {
     };
     lines.finish()?;
     head.require_timeline(&base.timeline)?;
-    if base != lineage.base() || head.lsn < base.lsn {
+    base.require_timeline(&lineage.timeline)?;
+    if base.lsn < lineage.base().lsn || head.lsn < base.lsn {
         return Err(Error::Corrupt(
             "source status has inconsistent lineage".into(),
         ));
@@ -167,6 +168,14 @@ pub fn decode_point(bytes: &[u8]) -> Result<Point> {
     let point = codec::tuple_point(lines.row()?)?;
     lines.finish()?;
     Ok(point)
+}
+
+pub fn encode_retention(retention: &Retention) -> Vec<u8> {
+    retention.encode()
+}
+
+pub fn decode_retention(bytes: &[u8]) -> Result<Retention> {
+    Retention::decode(bytes)
 }
 
 pub fn encode_batch_operations(operations: &[model::Mutation]) -> String {

@@ -14,7 +14,15 @@ pub struct Applied {
 
 impl Applied {
     pub fn read(root: &Path) -> Result<Self> {
-        let data = disk::read(&root.join("applied.v1"), 1024)?;
+        Self::read_file(&root.join("applied.v1"))
+    }
+
+    pub fn read_intent(path: &Path) -> Result<Self> {
+        Self::read_file(path)
+    }
+
+    fn read_file(path: &Path) -> Result<Self> {
+        let data = disk::read(path, 1024)?;
         let mut lines = Lines::new(&data)?;
         lines.tag("RW-APPLIED-v1")?;
         let point = codec::tuple_point(lines.row()?)?;
@@ -31,7 +39,7 @@ impl Applied {
         disk::replace(&root.join("applied.v1"), &self.encode())
     }
 
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         codec::seal(&format!(
             "RW-APPLIED-v1\n{}\n{}\n",
             codec::point_fields(&self.point),

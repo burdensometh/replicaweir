@@ -89,6 +89,13 @@ def demo(binary, root):
         assert "reached=true" in run(binary, "follow", replica.address, source, config, 1, 3, 0)
         assert "65\t6c617465" in run(binary, "read", replica.address, "latest", "key", "65")
         assert "apply_lag=0" in run(binary, "lag", source, replica.address)
+        # Register the reader, then reclaim old batches up to its receipt.
+        assert "followers=reader-a" in run(binary, "admit", source, "reader-a")
+        floor = run(binary, "reclaim", source)
+        assert "followers=reader-a" in floor
+        assert "floor=main-v1:3:" in floor
+        remaining = list((source_dir / "wal").iterdir())
+        assert len(remaining) <= 1, remaining
         replica.close()
         replica = None
         run(binary, "fence", source, "reader-a", "child-v1", *tip, receipt)

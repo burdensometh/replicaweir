@@ -21,6 +21,7 @@ pub enum Error {
     Corrupt(String),
     Conflict(String),
     Scope(String),
+    Rebootstrap(String),
     Remote { code: String, message: String },
     Fault(fault::Stage),
 }
@@ -33,6 +34,7 @@ impl Error {
             Self::Corrupt(_) => "corrupt",
             Self::Conflict(_) => "conflict",
             Self::Scope(_) => "scope",
+            Self::Rebootstrap(_) => "rebootstrap",
             Self::Remote { code, .. } => code,
             Self::Fault(_) => "fault",
         }
@@ -47,6 +49,7 @@ impl fmt::Display for Error {
             | Self::Corrupt(message)
             | Self::Conflict(message)
             | Self::Scope(message)
+            | Self::Rebootstrap(message)
             | Self::Remote { message, .. } => f.write_str(message),
             Self::Fault(stage) => write!(f, "interrupted at {stage}"),
         }

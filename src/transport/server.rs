@@ -62,7 +62,11 @@ impl Source {
         }
         let is_write = matches!(
             request,
-            Request::Commit(_) | Request::Ack(_) | Request::Fence(_)
+            Request::Commit(_)
+                | Request::Ack(_)
+                | Request::Fence(_)
+                | Request::Admit(_)
+                | Request::Reclaim
         );
         let result = self.execute(request);
         if is_write && matches!(result, Err(Error::Io(_))) {
@@ -92,6 +96,12 @@ impl Source {
                 let credit = WindowConfig::new(credit)?;
                 let status = self.primary.status();
                 after.require_timeline(&status.head.timeline)?;
+                if after.lsn < status.base.lsn {
+                    return Err(Error::Rebootstrap(format!(
+                        "cursor {after} precedes the retained floor {}; request a fresh bootstrap",
+                        status.base
+                    )));
+                }
                 if after.lsn > through || through > status.head.lsn {
                     return Err(Error::Scope(format!(
                         "requested window is outside source head {}",
@@ -126,6 +136,27 @@ impl Source {
                 }
                 Response::Seed(self.primary.snapshot().clone(), chunk_rows)
             }
+            Request::BootstrapSeed { chunk_rows } => {
+                if !(1..=seed::MAX_CHUNK_ROWS).contains(&chunk_rows) {
+                    return Err(Error::Invalid("invalid v1 seed chunk size".into()));
+                }
+                Response::Seed(
+                    self.primary.snapshot_at(self.primary.status().base.lsn)?,
+                    chunk_rows,
+                )
+            }
+            Request::Admit(follower) => {
+                let retention = self.primary.admit(follower)?;
+                Response::single("retention", types::encode_retention(&retention))
+            }
+            Request::Reclaim => {
+                let retention = self.primary.reclaim()?;
+                Response::single("retention", types::encode_retention(&retention))
+            }
+            Request::Retention => Response::single(
+                "retention",
+                types::encode_retention(self.primary.retention()),
+            ),
             Request::Fence(grant) => {
                 Response::single("handoff", self.primary.fence(grant)?.encode())
             }

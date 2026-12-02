@@ -68,7 +68,14 @@ impl AckBook {
         disk::make_dir(directory)
     }
 
-    pub fn open(directory: &Path, verify: impl Fn(&Point) -> Result<()>) -> Result<Self> {
+    /// Open the ACK book. `verify` checks points in the retained range; points
+    /// at or below `floor` predate reclamation and are accepted without a
+    /// chain lookup, since their records are gone by design.
+    pub fn open(
+        directory: &Path,
+        floor: &Point,
+        verify: impl Fn(&Point) -> Result<()>,
+    ) -> Result<Self> {
         let mut result = Self {
             directory: directory.to_path_buf(),
             records: BTreeMap::new(),
@@ -85,8 +92,14 @@ impl AckBook {
             {
                 return Err(Error::Corrupt("ACK file has the wrong name".into()));
             }
-            verify(&record.durable)?;
-            verify(&record.applied)?;
+            record.durable.require_timeline(&floor.timeline)?;
+            record.applied.require_timeline(&floor.timeline)?;
+            if record.durable.lsn > floor.lsn {
+                verify(&record.durable)?;
+            }
+            if record.applied.lsn > floor.lsn {
+                verify(&record.applied)?;
+            }
             result.records.insert(record.follower.clone(), record);
         }
         Ok(result)
