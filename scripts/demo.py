@@ -73,6 +73,22 @@ def demo(binary, root):
         assert "rows=0" in run(binary, "read", replica.address, "latest", "key", "65")
         assert "changed=0 only_source=0 only_replica=0" in run(binary, "compare-live", source, replica.address, 1)
 
+        # read-wait for the tip that is durable in the inbox but not applied
+        # yet: the deadline report must name the requested and applied points.
+        waited = subprocess.run(
+            [str(binary), "read-wait", replica.address, *tip, "200", "latest", "key", "65"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        print(f"$ read-wait ... -> {waited.returncode}")
+        if waited.stdout:
+            print(waited.stdout, end="")
+        if waited.stderr:
+            print(waited.stderr, file=sys.stderr, end="")
+        assert waited.returncode == 1, waited
+        assert "wait-timeout" in waited.stderr, waited.stderr
+        assert f"requested point {tip[0]}:{tip[1]}:{tip[2]}" in waited.stderr, waited.stderr
+        assert "current applied point main-v1:2:" in waited.stderr, waited.stderr
+
         replica.close()
         replica = None
         assert "state=pending-apply" in run(binary, "verify-archive", "standby", standby_dir)
@@ -88,6 +104,10 @@ def demo(binary, root):
         assert "pending=1" in run(binary, "standby-status", replica.address)
         assert "reached=true" in run(binary, "follow", replica.address, source, config, 1, 3, 0)
         assert "65\t6c617465" in run(binary, "read", replica.address, "latest", "key", "65")
+        # The floor tip is now applied; read-wait returns its snapshot immediately.
+        assert "65\t6c617465" in run(
+            binary, "read-wait", replica.address, *tip, "2000", "latest", "key", "65"
+        )
         assert "apply_lag=0" in run(binary, "lag", source, replica.address)
         replica.close()
         replica = None

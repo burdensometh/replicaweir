@@ -34,6 +34,8 @@ const HELP: &str = "ReplicaWeir v1 local database replication
   standby-status ADDRESS
   source-ack ADDRESS FOLLOWER
   read ADDRESS [latest | at TIMELINE LSN] [all | key HEX | range LOWER UPPER LIMIT]
+  read-wait ADDRESS TIMELINE LSN CHAIN TIMEOUT_MS [latest | at TIMELINE LSN] [all | key HEX | range LOWER UPPER LIMIT]
+  wait-read ADDRESS TIMELINE LSN CHAIN TIMEOUT_MS [query...] (alias of read-wait)
   export-seed ADDRESS PACKAGE [CHUNK_ROWS]
   seed-check PACKAGE
   init-standby ROOT FOLLOWER PACKAGE
@@ -135,6 +137,15 @@ pub fn dispatch(values: &[String]) -> Result<()> {
             let query = args.query()?;
             args.finish()?;
             read(&client.read(&query)?)
+        }
+        "read-wait" | "wait-read" | "read-after-write" | "wait-for-applied" => {
+            let client = args.client()?;
+            let minimum = args.point()?;
+            let timeout = args.wait_timeout()?;
+            let query = args.query_lenient()?;
+            args.finish()?;
+            let result = client.read_wait(&minimum, timeout, &query)?;
+            read(&result)
         }
         "export-seed" => {
             let client = args.client()?;

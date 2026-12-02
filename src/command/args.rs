@@ -92,6 +92,39 @@ impl<'a> Args<'a> {
             )),
             Some(_) => return Err(Error::Invalid("expected latest or at TIMELINE LSN".into())),
         };
+        self.query_selection(at)
+    }
+
+    /// Like [`Args::query`], but also accepts the row selection directly when
+    /// the `latest`/`at` point selector is omitted (as in
+    /// `read-wait ADDR POINT MS key HEX`).
+    pub fn query_lenient(&mut self) -> Result<Query> {
+        match self.optional() {
+            None => Query::new(None, None, None, inspect::MAX_READ_ROWS),
+            Some("latest") => self.query_selection(None),
+            Some("at") => {
+                let at = (
+                    TimelineId::new(self.take("read timeline")?)?,
+                    self.number("read LSN")?,
+                );
+                self.query_selection(Some(at))
+            }
+            Some("all") => Query::new(None, None, None, inspect::MAX_READ_ROWS),
+            Some("key") => Query::exact(None, codec::unhex(self.take("hex key")?)?),
+            Some("range") => {
+                let low = bound(self.take("lower hex key or -")?)?;
+                let high = bound(self.take("upper hex key or -")?)?;
+                Query::new(None, low, high, self.number("row limit")?)
+            }
+            // Tolerate a bare hex key as the shorthand for `key HEX`.
+            Some(other) if codec::unhex(other).is_ok() => Query::exact(None, codec::unhex(other)?),
+            Some(_) => Err(Error::Invalid(
+                "expected latest, at TIMELINE LSN, all, key HEX or range ...".into(),
+            )),
+        }
+    }
+
+    fn query_selection(&mut self, at: Option<(TimelineId, u64)>) -> Result<Query> {
         match self.optional() {
             None | Some("all") => Query::new(at, None, None, inspect::MAX_READ_ROWS),
             Some("key") => Query::exact(at, codec::unhex(self.take("hex key")?)?),
@@ -101,6 +134,23 @@ impl<'a> Args<'a> {
                 Query::new(at, low, high, self.number("row limit")?)
             }
             Some(_) => Err(Error::Invalid("expected all, key or range".into())),
+        }
+    }
+
+    /// Parse the `read-wait` deadline token. Ordinary values are relative
+    /// milliseconds. A value far beyond any realistic relative timeout (an
+    /// epoch-millisecond wall clock) is interpreted as an absolute deadline
+    /// and converted to the remaining relative wait.
+    pub fn wait_timeout(&mut self) -> Result<std::time::Duration> {
+        let text = self.take("wait timeout milliseconds")?;
+        let millis: u64 = parse_number(text, "wait timeout")?;
+        const ABSOLUTE_EPOCH_THRESHOLD: u64 = 100_000_000_000;
+        if millis >= ABSOLUTE_EPOCH_THRESHOLD {
+            let now = replicaweir::model::epoch_ms();
+            let remaining = millis.saturating_sub(now);
+            Ok(std::time::Duration::from_millis(remaining))
+        } else {
+            Ok(std::time::Duration::from_millis(millis))
         }
     }
 }

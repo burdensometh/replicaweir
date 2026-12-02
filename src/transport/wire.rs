@@ -3,6 +3,7 @@ use crate::{
     codec::{self, Lines, MAX_FRAME},
     model::{Mutation, Point, TimelineId},
     timeline::FollowerId,
+    wait::WaitRead,
 };
 use std::{
     io::{self, Read, Write},
@@ -144,6 +145,7 @@ pub enum Request {
     Fence(crate::timeline::Handoff),
     HandoffStatus,
     Read(crate::inspect::Query),
+    ReadWait(WaitRead),
     Page(crate::inspect::PageRequest),
     StandbyStatus,
     ReplicaSync {
@@ -212,6 +214,7 @@ pub fn read_request(input: &mut impl Read) -> Result<Request> {
                 codec::number(limit, "read limit")?,
             )?)
         }
+        "read-wait" | "wait-read" => Request::ReadWait(WaitRead::parse(&mut lines)?),
         "page" => Request::Page(crate::inspect::PageRequest::decode(&mut lines)?),
         "standby-status" => Request::StandbyStatus,
         "sync" => {

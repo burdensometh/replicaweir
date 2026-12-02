@@ -9,15 +9,17 @@ use crate::{
     primary::Primary,
     seed,
     standby::Standby,
+    wait::{self, WaitRead, WaitVerdict},
 };
 use std::{
     io,
     net::{TcpListener, TcpStream},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicUsize, Ordering},
     },
     thread,
+    time::Instant,
 };
 
 const MAX_CLIENTS: usize = 24;
@@ -142,6 +144,19 @@ impl Source {
                     .read_from(self.primary.snapshot(), |lsn| self.primary.snapshot_at(lsn))?
                     .encode(),
             ),
+            Request::ReadWait(wait) => {
+                // A primary applies every committed batch synchronously, so the
+                // requested floor is already visible. Apply the same timeline
+                // rule and serve the query from one snapshot.
+                let head = self.primary.status().head;
+                if wait.minimum.timeline != head.timeline {
+                    return Err(wait::timeline_error(&wait.minimum, &head));
+                }
+                let result = wait
+                    .query
+                    .read_from(self.primary.snapshot(), |lsn| self.primary.snapshot_at(lsn))?;
+                Response::single("read-wait", result.encode())
+            }
             Request::Page(request) => Response::single(
                 "page",
                 page(&request, self.primary.snapshot(), |lsn| {
@@ -161,7 +176,7 @@ struct Replica {
 }
 
 impl Replica {
-    fn execute(&mut self, request: Request) -> Result<Response> {
+    fn execute(&mut self, request: Request, applied_cv: &Condvar) -> Result<Response> {
         if self.failed_write {
             return Err(Error::Conflict(
                 "replica needs to reopen after a storage error".into(),
@@ -174,6 +189,9 @@ impl Replica {
                     .read_from(self.standby.snapshot(), |lsn| self.standby.snapshot_at(lsn))?
                     .encode(),
             )),
+            Request::ReadWait(_) => {
+                unreachable!("read-wait releases the replica lock while waiting")
+            }
             Request::Page(request) => Ok(Response::single(
                 "page",
                 page(&request, self.standby.snapshot(), |lsn| {
@@ -191,6 +209,8 @@ impl Replica {
                     self.failed_write = true;
                 }
                 result?;
+                // Wake every parked read-wait: the applied frontier moved.
+                applied_cv.notify_all();
                 Ok(Response::single(
                     "progress",
                     types::encode_progress(&self.standby.progress()),
@@ -211,10 +231,75 @@ impl Replica {
                 if self.standby.requires_reopen() {
                     self.failed_write = true;
                 }
-                Ok(Response::single("sync", result?.encode()))
+                let report = result?;
+                // The sync turn may have applied batches even when it also
+                // received durable-only ones; recheck waiters either way.
+                applied_cv.notify_all();
+                Ok(Response::single("sync", report.encode()))
             }
             _ => Err(Error::Invalid("request requires a primary endpoint".into())),
         }
+    }
+
+    /// Block until the wait floor is applied, the deadline expires or the
+    /// request is found to name another timeline. The replica mutex guard is
+    /// released while parked on `applied_cv`, so concurrent apply and read
+    /// connections make progress.
+    fn wait_read(
+        mut guard: MutexGuard<'_, Replica>,
+        applied_cv: &Condvar,
+        wait: WaitRead,
+    ) -> Result<Response> {
+        let deadline = Instant::now()
+            .checked_add(wait.timeout)
+            .unwrap_or_else(Instant::now);
+        loop {
+            let verdict = evaluate_wait(&guard.standby, &wait.minimum);
+            match verdict {
+                WaitVerdict::Ready => {
+                    // Read rows and the reported point from the one current
+                    // applied snapshot.
+                    let result = wait.query.read_from(guard.standby.snapshot(), |lsn| {
+                        guard.standby.snapshot_at(lsn)
+                    })?;
+                    return Ok(Response::single("read-wait", result.encode()));
+                }
+                WaitVerdict::WrongTimeline { requested, current } => {
+                    return Err(wait::timeline_error(&requested, &current));
+                }
+                WaitVerdict::DifferentHistory { requested, current } => {
+                    return Err(wait::history_error(&requested, &current));
+                }
+                WaitVerdict::Waiting => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let applied = guard.standby.progress().applied;
+                        return Err(wait::timeout_error(&wait.minimum, &applied, wait.timeout));
+                    }
+                    let remaining = deadline - now;
+                    let (next_guard, _) = applied_cv.wait_timeout(guard, remaining).unwrap();
+                    guard = next_guard;
+                }
+            }
+        }
+    }
+}
+
+/// Classify the wait floor against the live standby, verifying chain identity
+/// of the floor when the applied frontier has moved past its LSN.
+fn evaluate_wait(standby: &Standby, minimum: &crate::model::Point) -> WaitVerdict {
+    let progress = standby.progress();
+    match wait::verdict(minimum, &progress) {
+        WaitVerdict::Ready if progress.applied.lsn > minimum.lsn => {
+            match standby.point(minimum.lsn) {
+                Ok(recorded) if recorded == minimum => WaitVerdict::Ready,
+                Ok(_) | Err(_) => WaitVerdict::DifferentHistory {
+                    requested: minimum.clone(),
+                    current: progress.applied,
+                },
+            }
+        }
+        verdict => verdict,
     }
 }
 
@@ -237,12 +322,17 @@ pub fn serve_standby(listener: TcpListener, standby: Standby) -> Result<()> {
         standby,
         failed_write: false,
     });
+    // The condition variable is independent of the mutex value so a wait can
+    // park with the replica guard and other connections can lock, apply and
+    // notify.
+    let applied_cv = Condvar::new();
     serve(listener, move |request| {
         // Reject role-mismatched operations before locking. A misconfigured
         // sync loop reaching a replica can fail without waiting on its writer.
         if !matches!(
             request,
             Request::Read(_)
+                | Request::ReadWait(_)
                 | Request::Page(_)
                 | Request::StandbyStatus
                 | Request::ReplicaApply(_)
@@ -250,10 +340,13 @@ pub fn serve_standby(listener: TcpListener, standby: Standby) -> Result<()> {
         ) {
             return Err(Error::Invalid("request requires a primary endpoint".into()));
         }
-        replica
+        let mut guard = replica
             .lock()
-            .map_err(|_| Error::Conflict("replica state lock poisoned".into()))?
-            .execute(request)
+            .map_err(|_| Error::Conflict("replica state lock poisoned".into()))?;
+        match request {
+            Request::ReadWait(wait) => Replica::wait_read(guard, &applied_cv, wait),
+            other => guard.execute(other, &applied_cv),
+        }
     })
 }
 

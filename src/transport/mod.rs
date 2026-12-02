@@ -5,7 +5,8 @@ mod server;
 mod types;
 mod wire;
 
-pub use client::{Client, Window};
+pub use crate::wait::WaitRead;
+pub use client::{Client, WaitDeadline, Window};
 pub use config::WindowConfig;
 pub use follow::{FollowEvent, FollowOptions, FollowResult, follow, follow_with_wait, remaining};
 pub use server::{serve_primary, serve_standby};
@@ -14,9 +15,12 @@ pub use types::SyncReport;
 use crate::{
     Error, Result,
     fault::{Fault, Stage},
+    inspect::{Query, ReadResult},
+    model::Point,
     standby::Standby,
     timeline::{Handoff, Role},
 };
+use std::time::Duration;
 
 pub fn promote(
     source: Client,
@@ -94,4 +98,25 @@ fn network_failure(error: Error) -> Error {
         },
         error => error,
     }
+}
+
+/// Free-function form of [`Client::read_wait`] for callers that prefer the
+/// `transport::read_wait(client, point, timeout, query)` shape.
+pub fn read_wait(
+    client: Client,
+    minimum: &Point,
+    timeout: Duration,
+    query: &Query,
+) -> Result<ReadResult> {
+    client.read_wait(minimum, timeout, query)
+}
+
+/// Alias of [`read_wait`].
+pub fn wait_read(
+    client: Client,
+    minimum: &Point,
+    timeout: Duration,
+    query: &Query,
+) -> Result<ReadResult> {
+    read_wait(client, minimum, timeout, query)
 }

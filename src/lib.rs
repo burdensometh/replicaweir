@@ -4,6 +4,7 @@ pub mod seed;
 pub mod standby;
 pub mod timeline;
 pub mod transport;
+pub mod wait;
 
 pub mod codec;
 pub mod disk;
@@ -21,8 +22,16 @@ pub enum Error {
     Corrupt(String),
     Conflict(String),
     Scope(String),
-    Remote { code: String, message: String },
+    Remote {
+        code: String,
+        message: String,
+    },
     Fault(fault::Stage),
+    WaitTimeout {
+        requested: model::Point,
+        applied: model::Point,
+        timeout_ms: u64,
+    },
 }
 
 impl Error {
@@ -35,6 +44,7 @@ impl Error {
             Self::Scope(_) => "scope",
             Self::Remote { code, .. } => code,
             Self::Fault(_) => "fault",
+            Self::WaitTimeout { .. } => "wait-timeout",
         }
     }
 }
@@ -49,6 +59,15 @@ impl fmt::Display for Error {
             | Self::Scope(message)
             | Self::Remote { message, .. } => f.write_str(message),
             Self::Fault(stage) => write!(f, "interrupted at {stage}"),
+            Self::WaitTimeout {
+                requested,
+                applied,
+                timeout_ms,
+            } => write!(
+                f,
+                "read-wait deadline after {timeout_ms} ms exceeded: requested point {requested} \
+                 has not been applied; current applied point {applied}"
+            ),
         }
     }
 }

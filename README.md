@@ -52,6 +52,20 @@ $RW follow 127.0.0.1:8201 127.0.0.1:8200 var/entries.v1 2 10 25
 
 `read ADDRESS at TIMELINE LSN` reads a retained point on the current timeline. The point must be applied. Read ranges use inclusive lower and upper keys and return up to 64 rows. `compare-live` uses internal exclusive-cursor pages fixed to the exact shared point and returns row differences or an incomparable reason. Offline `compare`, `verify-archive` and `audit-samples` inspect persisted state. The optional archive window excludes its lower LSN and includes its upper LSN. A latency input starts with `RW-LATENCY-SAMPLES-v1`, followed by tab-separated timeline, LSN, chain and apply time in epoch milliseconds.
 
+### Read-after-write wait
+
+After committing a write on the source, the returned batch point (`TIMELINE LSN CHAIN`) is the minimum applied position a standby must reach. `read-wait` carries that floor and a millisecond deadline:
+
+```sh
+$RW commit 127.0.0.1:8200 put 61 32
+# point=main:4:<chain>
+$RW sync 127.0.0.1:8201 127.0.0.1:8200 2 0   # window credit 2, apply limit 0: durable inbox only
+$RW read-wait 127.0.0.1:8201 main 4 <chain> 5000 latest key 61
+$RW apply 127.0.0.1:8201 1                              # wakes the waiter
+```
+
+The standby keeps waiting while the floor batch is only persisted to its inbox and not applied. Once the applied frontier reaches the floor on the same timeline, the query runs against that single visible snapshot and the reply uses the same `point=... rows=...` format as `read`; the reported point is the snapshot's actual point (it may be ahead of the floor when several batches were applied together). On deadline expiry the command exits 1 and the error line begins with `wait-timeout:` and reports both the requested point and the current applied point. If the floor names another timeline, the wait ends immediately with a `scope:` error giving the timeline reason. The wait parks on an apply notification while releasing the node lock, so concurrent `apply`, `read` and `standby-status` calls on other connections keep working. `wait-read` is an alias; the `latest`/`at TIMELINE LSN` selector may be omitted (it defaults to the latest snapshot with the `all`/`key`/`range` selection).
+
 Offline `audit-reads KIND ROOT HISTORY_QUERY_FILE` accepts a header of `RW-HISTORY-QUERIES-v1`, followed by tab-separated label, timeline, LSN, and hex key. It reports each requested value or an unavailable point and counts journal file reads made for the queries.
 
 ## Planned handoff

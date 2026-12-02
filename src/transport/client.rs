@@ -11,11 +11,39 @@ use crate::{
     seed,
     standby::Progress,
     timeline::{FollowerId, Handoff},
+    wait::WaitRead,
 };
 use std::{
+    borrow::Borrow,
     net::{SocketAddr, TcpStream},
     path::Path,
+    time::{Duration, Instant},
 };
+
+/// A wait deadline accepted by [`Client::read_wait`]: a relative
+/// [`Duration`], a millisecond count as `u64`, or an absolute [`Instant`]
+/// (interpreted as the remaining time until it).
+pub trait WaitDeadline {
+    fn into_wait_timeout(self) -> Duration;
+}
+
+impl WaitDeadline for Duration {
+    fn into_wait_timeout(self) -> Duration {
+        self
+    }
+}
+
+impl WaitDeadline for u64 {
+    fn into_wait_timeout(self) -> Duration {
+        Duration::from_millis(self)
+    }
+}
+
+impl WaitDeadline for Instant {
+    fn into_wait_timeout(self) -> Duration {
+        self.saturating_duration_since(Instant::now())
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Client {
@@ -200,6 +228,82 @@ impl Client {
         )?)?;
         result.verify(query)?;
         Ok(result)
+    }
+
+    /// Read from a standby after waiting until its applied frontier reaches
+    /// `minimum` on the same timeline.
+    ///
+    /// `deadline` may be a relative [`Duration`], a millisecond count (`u64`),
+    /// or an absolute [`Instant`]. The server keeps waiting through durable
+    /// but unapplied batches and returns the rows and point of the one
+    /// snapshot that satisfied the floor. On deadline the server replies with
+    /// `Error::Remote { code: "wait-timeout", .. }` whose text names both the
+    /// requested and current applied points; a foreign timeline fails
+    /// immediately with code `scope`.
+    pub fn read_wait<P, D, Q>(self, minimum: P, deadline: D, query: Q) -> Result<ReadResult>
+    where
+        P: Borrow<Point>,
+        D: WaitDeadline,
+        Q: Borrow<Query>,
+    {
+        let minimum = minimum.borrow();
+        let query = query.borrow();
+        let timeout = deadline.into_wait_timeout();
+        let wait = WaitRead::new(minimum.clone(), timeout, query.clone())?;
+        let mut stream = wire::connect(self.address)?;
+        // Let the server's authoritative deadline reply arrive before the
+        // socket's own read timeout fires.
+        stream.set_read_timeout(Some(timeout.saturating_add(Duration::from_secs(5))))?;
+        stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+        wire::request(&mut stream, "read-wait", &wait.details())?;
+        let reply = wire::reply(&mut stream)?;
+        if reply.parts != 1 || !matches!(reply.kind.as_str(), "read-wait" | "read") {
+            return Err(Error::Corrupt(format!(
+                "expected one read-wait record, got reply kind {} with {} parts",
+                reply.kind, reply.parts
+            )));
+        }
+        let data = wire::receive(&mut stream, codec::MAX_FRAME)?;
+        let result = ReadResult::decode(&data)?;
+        result.verify(query)?;
+        if query.at().is_none()
+            && (result.point.timeline != minimum.timeline || result.point.lsn < minimum.lsn)
+        {
+            return Err(Error::Corrupt(format!(
+                "read-wait snapshot {} does not reach requested floor {minimum}",
+                result.point
+            )));
+        }
+        Ok(result)
+    }
+
+    /// Alias for [`Client::read_wait`] with the arguments in the same order.
+    pub fn wait_read<P, D, Q>(self, minimum: P, deadline: D, query: Q) -> Result<ReadResult>
+    where
+        P: Borrow<Point>,
+        D: WaitDeadline,
+        Q: Borrow<Query>,
+    {
+        self.read_wait(minimum, deadline, query)
+    }
+
+    /// Millisecond-count variant of [`Client::read_wait`].
+    pub fn read_wait_ms<P, Q>(self, minimum: P, timeout_ms: u64, query: Q) -> Result<ReadResult>
+    where
+        P: Borrow<Point>,
+        Q: Borrow<Query>,
+    {
+        self.read_wait(minimum, Duration::from_millis(timeout_ms), query)
+    }
+
+    /// Descriptive alias for [`Client::read_wait`] (read-after-write wait).
+    pub fn read_after_write<P, D, Q>(self, minimum: P, deadline: D, query: Q) -> Result<ReadResult>
+    where
+        P: Borrow<Point>,
+        D: WaitDeadline,
+        Q: Borrow<Query>,
+    {
+        self.read_wait(minimum, deadline, query)
     }
 
     pub fn page(self, request: &PageRequest) -> Result<Page> {
