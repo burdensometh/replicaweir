@@ -14,12 +14,40 @@ pub struct PageRequest {
     point: Point,
     after: Option<Vec<u8>>,
     limit: usize,
+    lower: Option<Vec<u8>>,
+    upper: Option<Vec<u8>>,
 }
 
 impl PageRequest {
     pub fn new(point: Point, after: Option<Vec<u8>>, limit: usize) -> Result<Self> {
+        Self::bounded(point, after, limit, None, None)
+    }
+
+    /// Build a page request restricted to the inclusive `lower..=upper`
+    /// interval. Range-limited reconciliation passes the standby's fixed
+    /// coverage so both scans page over exactly the materialized keys.
+    pub fn bounded(
+        point: Point,
+        after: Option<Vec<u8>>,
+        limit: usize,
+        lower: Option<Vec<u8>>,
+        upper: Option<Vec<u8>>,
+    ) -> Result<Self> {
         if let Some(key) = &after {
             model::validate_key(key)?;
+        }
+        if let Some(key) = &lower {
+            model::validate_key(key)?;
+        }
+        if let Some(key) = &upper {
+            model::validate_key(key)?;
+        }
+        if let (Some(low), Some(high)) = (&lower, &upper)
+            && low > high
+        {
+            return Err(Error::Invalid(
+                "page lower bound exceeds its upper bound".into(),
+            ));
         }
         if !(MIN_BUFFER..=MAX_READ_ROWS).contains(&limit) {
             return Err(Error::Invalid(format!(
@@ -30,6 +58,8 @@ impl PageRequest {
             point,
             after,
             limit,
+            lower,
+            upper,
         })
     }
 
@@ -37,10 +67,24 @@ impl PageRequest {
         &self.point
     }
 
+    pub fn after(&self) -> Option<&Vec<u8>> {
+        self.after.as_ref()
+    }
+
+    pub fn lower(&self) -> Option<&Vec<u8>> {
+        self.lower.as_ref()
+    }
+
+    pub fn upper(&self) -> Option<&Vec<u8>> {
+        self.upper.as_ref()
+    }
+
     pub(crate) fn describe(&self) -> String {
         let after = self.after.as_deref().map_or("-".into(), codec::hex);
+        let lower = self.lower.as_deref().map_or("-".into(), codec::hex);
+        let upper = self.upper.as_deref().map_or("-".into(), codec::hex);
         format!(
-            "{}\n{after}\t{}\n",
+            "{}\n{after}\t{}\t{lower}\t{upper}\n",
             codec::point_fields(&self.point),
             self.limit
         )
@@ -48,29 +92,58 @@ impl PageRequest {
 
     pub(crate) fn decode(lines: &mut Lines<'_>) -> Result<Self> {
         let point = codec::tuple_point(lines.row()?)?;
-        let [after, size] = lines.row()?;
+        let [after, size, low, high] = lines.row()?;
         let after = if after == "-" {
             None
         } else {
             Some(codec::unhex(after)?)
         };
-        Self::new(point, after, codec::number(size, "page rows")?)
+        let lower = if low == "-" {
+            None
+        } else {
+            Some(codec::unhex(low)?)
+        };
+        let upper = if high == "-" {
+            None
+        } else {
+            Some(codec::unhex(high)?)
+        };
+        Self::bounded(
+            point,
+            after,
+            codec::number(size, "page rows")?,
+            lower,
+            upper,
+        )
     }
 
     pub fn read(&self, view: &model::Snapshot) -> Result<Page> {
+        self.read_bounded(view, self.lower.as_deref(), self.upper.as_deref())
+    }
+
+    /// Like `read`, but never returns keys outside `lower..=upper`. Range
+    /// reconciliation sets both bounds to the standby coverage so paging on
+    /// either side stays inside the materialized interval.
+    pub fn read_bounded(
+        &self,
+        view: &model::Snapshot,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+    ) -> Result<Page> {
         if self.point != view.point {
             return Err(Error::Conflict(format!(
                 "page requires exactly {}",
                 self.point
             )));
         }
-        let lower = self
-            .after
-            .as_deref()
-            .map_or(Bound::Unbounded, Bound::Excluded);
+        let start = self.after.as_deref().map_or(
+            lower.map_or(Bound::Unbounded, Bound::Included),
+            Bound::Excluded,
+        );
+        let end = upper.map_or(Bound::Unbounded, Bound::Included);
         let mut data = view
             .rows
-            .range::<[u8], _>((lower, Bound::Unbounded))
+            .range::<[u8], _>((start, end))
             .take(self.limit + 1)
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect::<Vec<_>>();
@@ -152,6 +225,8 @@ struct Scan {
     client: Client,
     point: Point,
     cursor: Option<Vec<u8>>,
+    lower: Option<Vec<u8>>,
+    upper: Option<Vec<u8>>,
     next: bool,
     buffer: VecDeque<Row>,
     digest: Digest,
@@ -159,11 +234,19 @@ struct Scan {
 }
 
 impl Scan {
-    fn new(client: Client, point: &Point, limit: usize) -> Self {
+    fn bounded(
+        client: Client,
+        point: &Point,
+        limit: usize,
+        lower: Option<Vec<u8>>,
+        upper: Option<Vec<u8>>,
+    ) -> Self {
         Self {
             client,
             point: point.clone(),
             cursor: None,
+            lower,
+            upper,
             next: true,
             buffer: VecDeque::new(),
             digest: model::row_digest(&model::Rows::new()),
@@ -173,7 +256,13 @@ impl Scan {
 
     fn peek(&mut self) -> Result<Option<&Row>> {
         if self.buffer.is_empty() && self.next {
-            let request = PageRequest::new(self.point.clone(), self.cursor.take(), self.limit)?;
+            let request = PageRequest::bounded(
+                self.point.clone(),
+                self.cursor.take(),
+                self.limit,
+                self.lower.clone(),
+                self.upper.clone(),
+            )?;
             let page = self.client.page(&request)?;
             self.next = page.more;
             self.cursor = page.data.last().map(|(key, _)| key.clone());
@@ -225,7 +314,8 @@ pub fn compare_live(source: Client, replica: Client, page_rows: usize) -> Result
     if !(MIN_BUFFER..=MAX_READ_ROWS).contains(&page_rows) {
         return Err(Error::Invalid("page rows out of range".into()));
     }
-    let applied = replica.standby_status()?.applied;
+    let status = replica.standby_status()?;
+    let applied = status.applied;
     let head = source.primary_status()?;
     let incomparable = |reason| Comparison::Incomparable {
         reason,
@@ -242,8 +332,18 @@ pub fn compare_live(source: Client, replica: Client, page_rows: usize) -> Result
     if point != applied {
         return Ok(incomparable("different-history-at-applied-point".into()));
     }
+    // Learn the standby's fixed coverage so both scans page over exactly the
+    // interval the replica promised to materialize. A full standby reports no
+    // bounds and both scans stay unbounded, preserving the original behavior.
+    let coverage = replica.coverage()?;
     Ok(compare_pages(
-        source, replica, &point, head.head, page_rows,
+        source,
+        replica,
+        &point,
+        head.head,
+        page_rows,
+        coverage.lower,
+        coverage.upper,
     )?)
 }
 
@@ -253,9 +353,11 @@ fn compare_pages(
     point: &Point,
     head: Point,
     limit: usize,
+    lower: Option<Vec<u8>>,
+    upper: Option<Vec<u8>>,
 ) -> Result<Comparison> {
-    let mut left = Scan::new(source, point, limit);
-    let mut right = Scan::new(replica, point, limit);
+    let mut left = Scan::bounded(source, point, limit, lower.clone(), upper.clone());
+    let mut right = Scan::bounded(replica, point, limit, lower, upper);
     let mut diff = Difference::default();
     loop {
         let order = match (left.peek()?, right.peek()?) {

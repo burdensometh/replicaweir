@@ -50,6 +50,16 @@ $RW compare-live 127.0.0.1:8200 127.0.0.1:8201 16
 $RW follow 127.0.0.1:8201 127.0.0.1:8200 var/entries.v1 2 10 25
 ```
 
+### Range-limited standby
+
+A standby that only serves a fixed key interval chooses inclusive lower and upper hex keys at initialization. Either bound may be `-` for an open side; omitting the pair creates a full standby. The coverage is written once to `coverage.v1` and never changes: the seed and every later batch only materialize rows inside the interval, while all batches still advance the durable and applied watermarks and the cumulative ACK, including batches that miss the interval entirely.
+
+```sh
+$RW init-standby var/scoped replica-b var/seed 62 64
+```
+
+Reads whose key interval cannot touch the coverage fail with a `scope` error naming the standby coverage instead of returning an empty answer; overlapping ranges return their in-scope intersection. Reopening the directory keeps the original bounds. Both live (`compare-live`) and offline (`compare`) reconciliation restrict the full source view to the standby's interval, so rows the replica intentionally does not copy are never reported as differences.
+
 `read ADDRESS at TIMELINE LSN` reads a retained point on the current timeline. The point must be applied. Read ranges use inclusive lower and upper keys and return up to 64 rows. `compare-live` uses internal exclusive-cursor pages fixed to the exact shared point and returns row differences or an incomparable reason. Offline `compare`, `verify-archive` and `audit-samples` inspect persisted state. The optional archive window excludes its lower LSN and includes its upper LSN. A latency input starts with `RW-LATENCY-SAMPLES-v1`, followed by tab-separated timeline, LSN, chain and apply time in epoch milliseconds.
 
 Offline `audit-reads KIND ROOT HISTORY_QUERY_FILE` accepts a header of `RW-HISTORY-QUERIES-v1`, followed by tab-separated label, timeline, LSN, and hex key. It reports each requested value or an unavailable point and counts journal file reads made for the queries.
@@ -69,6 +79,8 @@ $RW serve-primary var/replica 127.0.0.1:8202
 ## v1 persistence and fault controls
 
 The v1 formats are written and read during normal operation. Primary and standby journal segments are immutable per-batch files. The applied frontier, role, lineages, handoff and per-follower cumulative receipts are separately checksummed records. A seed directory contains an ordered manifest and a complete set of checksummed row chunks. The standby accepts a seed at a retained historical point and follows subsequent batches. The v1 window configuration stores entry count. See [v1 formats](docs/v1.md).
+
+A range-limited standby additionally stores `RW-COVERAGE-v1`, its fixed inclusive key interval. Its seed image and replayed snapshot hold only covered rows, but the history point and all watermarks still track the complete batch stream. A full standby (no bounds) behaves exactly like a standby without a coverage record.
 
 The offline `pull-disk` command supports `before-send`, `after-receive`, `after-apply`, `before-ack` and `after-ack`. `apply-disk` supports `after-apply`. `promote` supports `after-intent`, `after-primary` and `after-role`. Each enabled fault terminates that invocation with 75 at the named boundary. These commands require an idle standby directory. A source started with `drop-ack-reply-once` records its first successful ACK and closes that connection before returning the reply.
 

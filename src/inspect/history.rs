@@ -115,6 +115,7 @@ pub fn audit_history(
                 node.snapshot(),
                 |lsn| node.snapshot_at(lsn),
                 || node.journal_reads(),
+                None,
             )
         }
         ArchiveKind::Standby => {
@@ -124,6 +125,7 @@ pub fn audit_history(
                 node.snapshot(),
                 |lsn| node.snapshot_at(lsn),
                 || node.journal_reads(),
+                Some(node.coverage()),
             )
         }
     }
@@ -134,13 +136,18 @@ fn audit(
     current: &Snapshot,
     mut historical: impl FnMut(Lsn) -> Result<Snapshot>,
     reads: impl Fn() -> u64,
+    coverage: Option<&crate::standby::Coverage>,
 ) -> Result<HistoryAudit> {
     let start = reads();
     let rows = queries
         .iter()
         .map(|spec| {
             let query = Query::exact(Some((spec.timeline.clone(), spec.lsn)), spec.key.clone())?;
-            let result = match query.read_from(current, |lsn| historical(lsn)) {
+            let result = match coverage
+                .map(|coverage| coverage.check_query(&query))
+                .transpose()
+                .and_then(|_| query.read_from(current, |lsn| historical(lsn)))
+            {
                 Ok(result) => Observation::Read(result),
                 Err(Error::Scope(reason)) => Observation::Unavailable(reason),
                 Err(error) => return Err(error),

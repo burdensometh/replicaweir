@@ -86,13 +86,19 @@ pub fn compare(source: &Primary, replica: &Standby, at: Option<Lsn>) -> Result<C
     if left.point != right.point {
         return Ok(incomparable(format!("different-history-at-{cutoff}")));
     }
-    let keys: BTreeSet<_> = left.rows.keys().chain(right.rows.keys()).collect();
+    // A range-limited standby intentionally omits rows outside its fixed
+    // interval. Restrict the full source view to the same coverage so normal
+    // un-replicated rows never count as differences.
+    let coverage = replica.coverage();
+    let left_rows = coverage.filter_rows(&left.rows);
+    let right_rows = coverage.filter_rows(&right.rows);
+    let keys: BTreeSet<_> = left_rows.keys().chain(right_rows.keys()).collect();
     let mut changed = 0;
     let mut only_source = 0;
     let mut only_replica = 0;
     let mut examples = Vec::new();
     for key in keys {
-        match (left.rows.get(key), right.rows.get(key)) {
+        match (left_rows.get(key), right_rows.get(key)) {
             (Some(left), Some(right)) if left == right => continue,
             (Some(_), Some(_)) => changed += 1,
             (Some(_), None) => only_source += 1,
@@ -109,8 +115,8 @@ pub fn compare(source: &Primary, replica: &Standby, at: Option<Lsn>) -> Result<C
         changed,
         only_source,
         only_replica,
-        source_digest: left.row_digest(),
-        replica_digest: right.row_digest(),
+        source_digest: crate::model::row_digest(&left_rows),
+        replica_digest: crate::model::row_digest(&right_rows),
         examples,
     })
 }

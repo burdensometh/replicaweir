@@ -8,7 +8,7 @@ use replicaweir::{
     model::{Batch, Mutation, Point},
     primary::{Primary, ack::Ack},
     seed,
-    standby::Standby,
+    standby::{Coverage, Standby},
     timeline::{FollowerId, Handoff},
     transport::WindowConfig,
 };
@@ -76,7 +76,7 @@ fn v1_writers_reopen_primary_seed_standby_and_config() {
     config_values.write(&config).unwrap();
     assert_eq!(WindowConfig::read(&config).unwrap(), config_values);
 
-    Standby::create(&replica, follower.clone(), &package).unwrap();
+    Standby::create(&replica, follower.clone(), &package, &Coverage::full()).unwrap();
     let mut node = Standby::open(&replica).unwrap();
     assert!(node.receive(&next).unwrap());
     assert!(!node.receive(&next).unwrap());
@@ -144,7 +144,7 @@ fn seed_lists_missing_invalid_and_extra_chunks_and_refuses_install() {
     assert!(matches!(report.chunks[1], seed::ChunkState::Invalid(_)));
     assert_eq!(report.chunks[2], seed::ChunkState::Verified);
     assert_eq!(report.extra, ["extra"]);
-    assert!(Standby::create(&rejected, FollowerId::new("r").unwrap(), &package).is_err());
+    assert!(Standby::create(&rejected, FollowerId::new("r").unwrap(), &package, &Coverage::full()).is_err());
     assert!(!rejected.exists());
 }
 
@@ -164,7 +164,7 @@ fn rejects_gaps_in_both_paths_and_divergent_or_backward_receipts() {
     assert!(main.window(&second.point, 1, 1).is_err());
     assert_eq!(main.window(&initial, 2, 1).unwrap(), vec![first.clone()]);
     let follower = FollowerId::new("gap-reader").unwrap();
-    Standby::create(&replica, follower.clone(), &package).unwrap();
+    Standby::create(&replica, follower.clone(), &package, &Coverage::full()).unwrap();
     let mut node = Standby::open(&replica).unwrap();
     assert!(node.receive(&second).is_err());
     node.receive(&first).unwrap();
@@ -199,7 +199,7 @@ fn interrupted_apply_is_durable_and_samples_keep_their_source_identity() {
     seed::write(&package, main.snapshot(), 2).unwrap();
     let first = main.commit_at(10, vec![put(b"a", b"published")]).unwrap();
     let second = main.commit_at(20, vec![put(b"b", b"pending")]).unwrap();
-    Standby::create(&replica, FollowerId::new("clock-reader").unwrap(), &package).unwrap();
+    Standby::create(&replica, FollowerId::new("clock-reader").unwrap(), &package, &Coverage::full()).unwrap();
     let mut node = Standby::open(&replica).unwrap();
     node.receive(&first).unwrap();
     node.receive(&second).unwrap();

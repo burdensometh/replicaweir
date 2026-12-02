@@ -36,7 +36,7 @@ const HELP: &str = "ReplicaWeir v1 local database replication
   read ADDRESS [latest | at TIMELINE LSN] [all | key HEX | range LOWER UPPER LIMIT]
   export-seed ADDRESS PACKAGE [CHUNK_ROWS]
   seed-check PACKAGE
-  init-standby ROOT FOLLOWER PACKAGE
+  init-standby ROOT FOLLOWER PACKAGE [LOWER_HEX|- UPPER_HEX|-]
   window-write FILE ENTRIES
   window-read FILE
   window ADDRESS TIMELINE LSN CHAIN THROUGH ENTRIES
@@ -166,8 +166,18 @@ pub fn dispatch(values: &[String]) -> Result<()> {
             let root = args.path("new standby root")?;
             let follower = FollowerId::new(args.take("follower")?)?;
             let seed = args.path("seed package")?;
+            // An omitted pair keeps the standby a full replica. Supplying a
+            // pair fixes the inclusive key interval materialized for the life
+            // of the node; either side may be "-" for an open bound.
+            let coverage = match args.optional() {
+                None => replicaweir::standby::Coverage::new(None, None)?,
+                Some(lower) => {
+                    let upper = args.take("upper coverage key or -")?;
+                    replicaweir::standby::Coverage::new(args::bound(lower)?, args::bound(upper)?)?
+                }
+            };
             args.finish()?;
-            progress(&Standby::create(root, follower, seed)?)
+            progress(&Standby::create(root, follower, seed, &coverage)?)
         }
         "window-write" => {
             let path = args.path("new v1 config")?;
@@ -260,6 +270,7 @@ pub fn dispatch(values: &[String]) -> Result<()> {
                 }
                 "standby" => {
                     let node = Standby::open(root)?;
+                    node.check_read(&query)?;
                     read(&query.read_from(node.snapshot(), |lsn| node.snapshot_at(lsn))?)
                 }
                 _ => {

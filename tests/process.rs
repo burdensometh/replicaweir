@@ -6,7 +6,7 @@ use replicaweir::{
     inspect::{self, Comparison, PageRequest, Query},
     model::{Mutation, Point},
     primary::Primary,
-    standby::Standby,
+    standby::{Coverage, Standby},
     timeline::{FollowerId, Handoff, Role},
     transport::{self, FollowOptions, WindowConfig},
 };
@@ -28,7 +28,7 @@ fn two_services_send_seed_and_keep_read_ahead_of_promotion_separate() {
     src.commit(&[set(b"a", b"v1"), set(b"b", b"base")]).unwrap();
     assert_eq!(src.export_seed(&package, 1).unwrap().chunks.len(), 2);
     let follower = FollowerId::new("flow-reader").unwrap();
-    Standby::create(&standby_path, follower.clone(), &package).unwrap();
+    Standby::create(&standby_path, follower.clone(), &package, &Coverage::full()).unwrap();
     let read = Service::start("standby", &standby_path, &[]);
     let dst = read.client();
     let second = src
@@ -98,7 +98,7 @@ fn ack_reply_loss_reconnects_using_the_actual_inbox_and_cumulative_receipt() {
     let src = main.client();
     src.export_seed(&seed, 2).unwrap();
     let follower = FollowerId::new("lost-reader").unwrap();
-    Standby::create(&replica, follower.clone(), &seed).unwrap();
+    Standby::create(&replica, follower.clone(), &seed, &Coverage::full()).unwrap();
     let reader = Service::start("standby", &replica, &[]);
     let expected = src.commit(&[set(b"a", b"final")]).unwrap().point;
     let credit = WindowConfig::new(1).unwrap();
@@ -153,7 +153,7 @@ fn legal_process_faults_reopen_with_separate_durable_and_applied_positions() {
     ] {
         let replica = fixture.path(stage);
         let follower = FollowerId::new(stage).unwrap();
-        Standby::create(&replica, follower.clone(), &seed).unwrap();
+        Standby::create(&replica, follower.clone(), &seed, &Coverage::full()).unwrap();
         let out = run(&["pull-disk", path(&replica), &address, "1", "1", stage]);
         assert_eq!(
             out.status.code(),
@@ -204,7 +204,7 @@ fn promotion_fault_recovery_preserves_fencing_and_publishes_one_writer() {
         let base = src.commit(&[set(b"a", b"old")]).unwrap();
         src.export_seed(&seed_path, 1).unwrap();
         let follower = FollowerId::new(stage).unwrap();
-        Standby::create(&replica_path, follower.clone(), &seed_path).unwrap();
+        Standby::create(&replica_path, follower.clone(), &seed_path, &Coverage::full()).unwrap();
         let address = main.address.to_string();
         let fake = Handoff::new(base.point.clone(), follower.clone(), id(stage)).unwrap();
         fs::write(&receipt, fake.encode()).unwrap();

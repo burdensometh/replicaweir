@@ -146,6 +146,7 @@ pub enum Request {
     Read(crate::inspect::Query),
     Page(crate::inspect::PageRequest),
     StandbyStatus,
+    Coverage,
     ReplicaSync {
         address: SocketAddr,
         window: usize,
@@ -214,6 +215,7 @@ pub fn read_request(input: &mut impl Read) -> Result<Request> {
         }
         "page" => Request::Page(crate::inspect::PageRequest::decode(&mut lines)?),
         "standby-status" => Request::StandbyStatus,
+        "coverage" => Request::Coverage,
         "sync" => {
             let [address, window, max_apply] = lines.row()?;
             Request::ReplicaSync {

@@ -148,7 +148,19 @@ impl Journal {
             .collect()
     }
 
-    pub fn replay(&self, mut view: Snapshot, to: Lsn) -> Result<Snapshot> {
+    pub fn replay(&self, view: Snapshot, to: Lsn) -> Result<Snapshot> {
+        self.replay_scoped(view, to, None)
+    }
+
+    /// Rebuild a view through `to`. When `coverage` is supplied, mutations on
+    /// keys outside the interval are skipped while every batch still advances
+    /// the history point, so a fully off-range batch moves the frontier too.
+    pub fn replay_scoped(
+        &self,
+        mut view: Snapshot,
+        to: Lsn,
+        coverage: Option<&crate::standby::Coverage>,
+    ) -> Result<Snapshot> {
         self.verify(&view.point)?;
         self.point(to)?;
         if to < view.point.lsn {
@@ -158,7 +170,17 @@ impl Journal {
             std::ops::Bound::Excluded(view.point.lsn),
             std::ops::Bound::Included(to),
         )) {
-            view.advance(&self.read(lsn)?)?;
+            let batch = self.read(lsn)?;
+            if let Some(coverage) = coverage {
+                for operation in &batch.operations {
+                    if coverage.contains(operation.key()) {
+                        operation.apply(&mut view.rows);
+                    }
+                }
+                view.point = batch.point;
+            } else {
+                view.advance(&batch)?;
+            }
         }
         Ok(view)
     }

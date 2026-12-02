@@ -168,22 +168,38 @@ impl Replica {
             ));
         }
         match request {
-            Request::Read(query) => Ok(Response::single(
-                "read",
-                query
-                    .read_from(self.standby.snapshot(), |lsn| self.standby.snapshot_at(lsn))?
+            Request::Read(query) => {
+                self.standby.check_read(&query)?;
+                Ok(Response::single(
+                    "read",
+                    query
+                        .read_from(self.standby.snapshot(), |lsn| self.standby.snapshot_at(lsn))?
+                        .encode(),
+                ))
+            }
+            Request::Page(request) => {
+                self.standby.check_page(&request)?;
+                let lower = self.standby.page_lower();
+                let upper = self.standby.page_upper();
+                Ok(Response::single(
+                    "page",
+                    page_bounded(
+                        &request,
+                        self.standby.snapshot(),
+                        lower,
+                        upper,
+                        |lsn| self.standby.snapshot_at(lsn),
+                    )?
                     .encode(),
-            )),
-            Request::Page(request) => Ok(Response::single(
-                "page",
-                page(&request, self.standby.snapshot(), |lsn| {
-                    self.standby.snapshot_at(lsn)
-                })?
-                .encode(),
-            )),
+                ))
+            }
             Request::StandbyStatus => Ok(Response::single(
                 "progress",
                 types::encode_progress(&self.standby.progress()),
+            )),
+            Request::Coverage => Ok(Response::single(
+                "coverage",
+                self.standby.coverage().encode(),
             )),
             Request::ReplicaApply(limit) => {
                 let result = self.standby.apply(limit, &mut Fault::default());
@@ -245,6 +261,7 @@ pub fn serve_standby(listener: TcpListener, standby: Standby) -> Result<()> {
             Request::Read(_)
                 | Request::Page(_)
                 | Request::StandbyStatus
+                | Request::Coverage
                 | Request::ReplicaApply(_)
                 | Request::ReplicaSync { .. }
         ) {
@@ -262,11 +279,38 @@ fn page(
     latest: &crate::model::Snapshot,
     historical: impl FnOnce(u64) -> Result<crate::model::Snapshot>,
 ) -> Result<Page> {
+    page_bounded(request, latest, None, None, historical)
+}
+
+/// Serve a page. The request may carry its own interval (used when scanning a
+/// full source through a range-limited reconciliation); the node's own bounds
+/// are intersected with it so a standby can never page outside its coverage.
+fn page_bounded(
+    request: &PageRequest,
+    latest: &crate::model::Snapshot,
+    node_lower: Option<&[u8]>,
+    node_upper: Option<&[u8]>,
+    historical: impl FnOnce(u64) -> Result<crate::model::Snapshot>,
+) -> Result<Page> {
+    let lower = match (request.lower().map(|key| key.as_slice()), node_lower) {
+        (Some(request_lower), Some(node_lower)) => {
+            Some(if request_lower > node_lower { request_lower } else { node_lower })
+        }
+        (Some(lower), None) | (None, Some(lower)) => Some(lower),
+        (None, None) => None,
+    };
+    let upper = match (request.upper().map(|key| key.as_slice()), node_upper) {
+        (Some(request_upper), Some(node_upper)) => {
+            Some(if request_upper < node_upper { request_upper } else { node_upper })
+        }
+        (Some(upper), None) | (None, Some(upper)) => Some(upper),
+        (None, None) => None,
+    };
     latest.point.require_timeline(&request.point().timeline)?;
     if request.point().lsn == latest.point.lsn {
-        request.read(latest)
+        request.read_bounded(latest, lower, upper)
     } else {
-        request.read(&historical(request.point().lsn)?)
+        request.read_bounded(&historical(request.point().lsn)?, lower, upper)
     }
 }
 

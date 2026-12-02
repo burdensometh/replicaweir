@@ -53,6 +53,12 @@ impl Client {
         types::decode_progress(&self.request("standby-status", "", "progress", 4096)?)
     }
 
+    /// Fetch the standby's fixed key coverage. Used by live reconciliation to
+    /// restrict comparison to the interval the replica actually materializes.
+    pub fn coverage(self) -> Result<crate::standby::Coverage> {
+        crate::standby::Coverage::decode(&self.request("coverage", "", "coverage", 2048)?)
+    }
+
     pub fn commit(self, operations: &[Mutation]) -> Result<Batch> {
         // Validate budgets before making a remote write.
         crate::model::validate_batch(operations)?;

@@ -53,6 +53,14 @@ impl Query {
         self.at.as_ref().map(|(timeline, lsn)| (timeline, *lsn))
     }
 
+    pub fn lower(&self) -> Option<&Vec<u8>> {
+        self.lower.as_ref()
+    }
+
+    pub fn upper(&self) -> Option<&Vec<u8>> {
+        self.upper.as_ref()
+    }
+
     pub fn read_from(
         &self,
         latest: &Snapshot,

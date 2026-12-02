@@ -5,7 +5,7 @@ use replicaweir::{
     model::{Mutation, TimelineId},
     primary::Primary,
     seed,
-    standby::Standby,
+    standby::{Coverage, Standby},
     timeline::FollowerId,
 };
 use std::{
@@ -27,7 +27,7 @@ fn main() -> Result<()> {
     Primary::create(&source, TimelineId::new("bench")?)?;
     let mut primary = Primary::open(&source)?;
     seed::write(&package, primary.snapshot(), 16)?;
-    Standby::create(&replica, FollowerId::new("bench-read")?, &package)?;
+    Standby::create(&replica, FollowerId::new("bench-read")?, &package, &Coverage::full())?;
     let mut standby = Standby::open(&replica)?;
 
     let mut samples = Vec::with_capacity(batches);

@@ -109,7 +109,7 @@ fn parse_number<T: std::str::FromStr>(text: &str, name: &str) -> Result<T> {
     codec::number(text, name).map_err(|error| Error::Invalid(error.to_string()))
 }
 
-fn bound(text: &str) -> Result<Option<Vec<u8>>> {
+pub(crate) fn bound(text: &str) -> Result<Option<Vec<u8>>> {
     if text == "-" {
         Ok(None)
     } else {
