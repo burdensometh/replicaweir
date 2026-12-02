@@ -166,12 +166,31 @@ fn rejects_gaps_in_both_paths_and_divergent_or_backward_receipts() {
     let follower = FollowerId::new("gap-reader").unwrap();
     Standby::create(&replica, follower.clone(), &package).unwrap();
     let mut node = Standby::open(&replica).unwrap();
-    assert!(node.receive(&second).is_err());
+    // A batch beyond a missing predecessor is retained on disk but cannot join
+    // the durable prefix until the gap is filled by the normal sync flow.
+    assert!(node.receive(&second).unwrap());
+    assert_eq!(node.progress().durable, initial);
+    assert_eq!(node.held_batches(), 1);
+    assert!(node.point(2).is_err());
+    assert!(node.snapshot_at(2).is_err());
+    // Re-sending the identical held batch is idempotent and stores nothing new.
+    assert!(!node.receive(&second).unwrap());
+    assert_eq!(node.held_batches(), 1);
     node.receive(&first).unwrap();
+    assert_eq!(node.held_batches(), 0);
+    assert_eq!(node.progress().durable, second.point);
+    // A batch with the same LSN but a different chain identity conflicts.
     assert!(
         node.receive(&Batch::new(&initial, 0, vec![put(b"a", b"divergent")]).unwrap())
             .is_err()
     );
+    // Same point identity with altered payload conflicts instead of replacing.
+    let tampered = Batch {
+        operations: vec![put(b"a", b"forged")],
+        ..second.clone()
+    };
+    assert!(node.receive(&tampered).is_err());
+    // The retained batch is untouched and the prefix applies cleanly.
     node.apply(1, &mut Fault::default()).unwrap();
     main.record_ack(node.progress().ack()).unwrap();
     assert!(

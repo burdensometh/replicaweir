@@ -1,4 +1,5 @@
 mod apply;
+mod inbox;
 
 use crate::{
     Error, Result,
@@ -6,11 +7,12 @@ use crate::{
     disk,
     fault::{Fault, Stage},
     model::{self, Batch, Lsn, Point, Snapshot},
-    primary::{ack::Ack, journal::Journal},
+    primary::ack::Ack,
     seed,
     timeline::{self, FollowerId, Handoff, Role},
 };
 use apply::Applied;
+use inbox::Inbox;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +42,7 @@ impl Progress {
 pub struct Standby {
     root: PathBuf,
     follower: FollowerId,
-    inbox: Journal,
+    inbox: Inbox,
     base: Snapshot,
     current: Snapshot,
     applied: Applied,
@@ -63,7 +65,7 @@ impl Standby {
                 &codec::seal(&format!("RW-STANDBY-v1\n{follower}\n")),
             )?;
             seed::write(&stage.join("base"), snapshot, seed::DEFAULT_CHUNK_ROWS)?;
-            Journal::create(&stage.join("inbox"))?;
+            Inbox::create(&stage.join("inbox"))?;
             Applied {
                 point: snapshot.point.clone(),
                 changed_ms: model::epoch_ms(),
@@ -77,7 +79,7 @@ impl Standby {
         let lock = disk::WriterLock::acquire(root)?;
         let follower = read_id(root)?;
         let base = seed::load(&root.join("base"))?;
-        let inbox = Journal::open(&root.join("inbox"), &base.point)?;
+        let inbox = Inbox::open(&root.join("inbox"), &base.point)?;
         let applied = Applied::read(root)?;
         inbox.verify(&applied.point)?;
         apply::check_interval(inbox.head(), &applied.point)?;
@@ -141,6 +143,12 @@ impl Standby {
         self.inbox.read_count()
     }
 
+    /// Count of batches retained on disk that are blocked behind an unfilled
+    /// gap and so excluded from the durable prefix and cumulative receipts.
+    pub fn held_batches(&self) -> usize {
+        self.inbox.held_count()
+    }
+
     fn require_replica(&self) -> Result<()> {
         if self.requires_reopen {
             return Err(Error::Conflict(
@@ -160,29 +168,16 @@ impl Standby {
         Ok(())
     }
 
+    /// Persist a received batch. Batches past a missing predecessor are held on
+    /// disk until the gap fills; the durable point only tracks the contiguous
+    /// prefix. Returns `false` when the identical batch was already retained.
     pub fn receive(&mut self, batch: &Batch) -> Result<bool> {
         self.require_replica()?;
-        batch.point.require_timeline(&self.base.point.timeline)?;
-        if batch.point.lsn <= self.inbox.head().lsn {
-            if batch.point.lsn <= self.base.point.lsn {
-                return Err(Error::Scope(
-                    "received batch is at or below the seed".into(),
-                ));
-            }
-            self.inbox.verify(&batch.point)?;
-            if self.inbox.read(batch.point.lsn)? != *batch {
-                return Err(Error::Conflict(
-                    "conflicting repeat of durable batch".into(),
-                ));
-            }
-            return Ok(false);
-        }
-        let result = self.inbox.append(batch);
+        let result = self.inbox.store(batch);
         if matches!(result, Err(Error::Io(_))) {
             self.requires_reopen = true;
         }
-        result?;
-        Ok(true)
+        result
     }
 
     pub fn apply(&mut self, limit: usize, fault: &mut Fault) -> Result<usize> {
