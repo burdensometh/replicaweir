@@ -120,11 +120,15 @@ impl Source {
                     .ok_or_else(|| Error::Scope(format!("no ACK known for {follower}")))?;
                 Response::single("ack", record.encode())
             }
-            Request::Seed { chunk_rows } => {
+            Request::Seed { chunk_rows, at } => {
                 if !(1..=seed::MAX_CHUNK_ROWS).contains(&chunk_rows) {
                     return Err(Error::Invalid("invalid v1 seed chunk size".into()));
                 }
-                Response::Seed(self.primary.snapshot().clone(), chunk_rows)
+                let snapshot = match at {
+                    None => self.primary.snapshot().clone(),
+                    Some((timeline, lsn)) => self.primary.seed_snapshot_at(&timeline, lsn)?,
+                };
+                Response::Seed(snapshot, chunk_rows)
             }
             Request::Fence(grant) => {
                 Response::single("handoff", self.primary.fence(grant)?.encode())

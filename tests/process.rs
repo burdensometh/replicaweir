@@ -6,6 +6,7 @@ use replicaweir::{
     inspect::{self, Comparison, PageRequest, Query},
     model::{Mutation, Point},
     primary::Primary,
+    seed,
     standby::Standby,
     timeline::{FollowerId, Handoff, Role},
     transport::{self, FollowOptions, WindowConfig},
@@ -14,6 +15,299 @@ use std::{fs, time::Duration};
 
 fn set(key: &[u8], value: &[u8]) -> Mutation {
     Mutation::Put(key.into(), value.into())
+}
+
+#[test]
+fn export_seed_at_retained_point_is_fixed_under_later_commits_and_follows_on() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source");
+    let package = fixture.path("seed-at");
+    let replica = fixture.path("replica");
+    Primary::create(&source, id("replay")).unwrap();
+    let main = Service::start("primary", &source, &[]);
+    let src = main.client();
+    let first = src
+        .commit(&[set(b"a", b"one"), set(b"b", b"base")])
+        .unwrap();
+    let second = src.commit(&[set(b"a", b"two")]).unwrap();
+    let at = (first.point.timeline.clone(), first.point.lsn);
+    let manifest = src.export_seed_at(&package, 1, Some(at)).unwrap();
+    assert_eq!(manifest.point, first.point);
+    assert_eq!(manifest.row_count, 2);
+
+    // Commits that land after the export request must not change the package.
+    let third = src.commit(&[set(b"c", b"after-export")]).unwrap();
+    assert_eq!(third.point.lsn, 3);
+    let snapshot = seed::load(&package).unwrap();
+    assert_eq!(snapshot.point, first.point);
+    assert_eq!(
+        snapshot.rows.get(b"a".as_slice()).map(Vec::as_slice),
+        Some(b"one".as_slice())
+    );
+    assert_eq!(
+        snapshot.rows.get(b"b".as_slice()).map(Vec::as_slice),
+        Some(b"base".as_slice())
+    );
+    assert!(!snapshot.rows.contains_key(b"c".as_slice()));
+
+    let follower = FollowerId::new("replay-reader").unwrap();
+    Standby::create(&replica, follower, &package).unwrap();
+    let reader = Service::start("standby", &replica, &[]);
+    let dst = reader.client();
+    let report = dst
+        .sync_standby(main.address, WindowConfig::new(2).unwrap(), 1)
+        .unwrap();
+    assert_eq!(report.progress.applied, second.point);
+    assert_eq!(
+        dst.read(&Query::exact(None, b"a".into()).unwrap())
+            .unwrap()
+            .get(b"a"),
+        Some(b"two".as_slice())
+    );
+    drop(reader);
+    let node = Standby::open(&replica).unwrap();
+    assert_eq!(node.progress().durable, third.point);
+    assert_eq!(node.progress().applied, second.point);
+    assert_eq!(node.progress().base, first.point);
+}
+
+#[test]
+fn export_seed_at_rejects_ahead_other_timeline_and_below_base_without_publishing() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source");
+    Primary::create(&source, id("strict")).unwrap();
+    let main = Service::start("primary", &source, &[]);
+    let src = main.client();
+    src.commit(&[set(b"a", b"one")]).unwrap();
+    let head = src.primary_status().unwrap();
+    for (label, timeline, lsn) in [
+        ("ahead", head.head.timeline.clone(), head.head.lsn + 1),
+        ("foreign", id("other"), 1),
+    ] {
+        let package = fixture.path(label);
+        let result = src.export_seed_at(&package, 1, Some((timeline, lsn)));
+        assert!(result.is_err(), "{label}");
+        assert!(!package.exists(), "{label} published a destination");
+    }
+}
+
+#[test]
+fn export_seed_at_below_child_base_fails_but_the_retained_base_exports() {
+    let fixture = Fixture::new();
+    let parent = fixture.path("parent");
+    let seed = fixture.path("seed");
+    let replica = fixture.path("replica");
+    let receipt = fixture.path("handoff.v1");
+    Primary::create(&parent, id("parent-tl")).unwrap();
+    let main = Service::start("primary", &parent, &[]);
+    let src = main.client();
+    let anchor = src.commit(&[set(b"a", b"one")]).unwrap();
+    src.export_seed(&seed, 1).unwrap();
+    let follower = FollowerId::new("child-reader").unwrap();
+    Standby::create(&replica, follower.clone(), &seed).unwrap();
+    ok(&[
+        "pull-disk",
+        path(&replica),
+        &main.address.to_string(),
+        "1",
+        "1",
+    ]);
+    let grant = Handoff::new(anchor.point.clone(), follower, id("child-tl")).unwrap();
+    fs::write(&receipt, src.fence(&grant).unwrap().encode()).unwrap();
+    ok(&[
+        "promote",
+        path(&replica),
+        &main.address.to_string(),
+        path(&receipt),
+    ]);
+    drop(main);
+    let child = Service::start("primary", &replica, &[]);
+    let dst = child.client();
+    let status = dst.primary_status().unwrap();
+    assert_eq!(status.base, status.head);
+    let below = fixture.path("below");
+    let result = dst.export_seed_at(
+        &below,
+        1,
+        Some((status.base.timeline.clone(), status.base.lsn - 1)),
+    );
+    assert!(result.is_err());
+    assert!(!below.exists());
+    let at_base = fixture.path("at-base");
+    let manifest = dst
+        .export_seed_at(
+            &at_base,
+            1,
+            Some((status.base.timeline.clone(), status.base.lsn)),
+        )
+        .unwrap();
+    assert_eq!(manifest.point, status.base);
+}
+
+#[test]
+fn export_seed_at_origin_and_head_return_the_exact_point() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source");
+    Primary::create(&source, id("edges")).unwrap();
+    let main = Service::start("primary", &source, &[]);
+    let src = main.client();
+    let origin = src.primary_status().unwrap().base;
+    let empty = fixture.path("origin");
+    let head = fixture.path("head");
+    assert_eq!(
+        src.export_seed_at(&empty, 1, Some((origin.timeline.clone(), 0)))
+            .unwrap()
+            .point,
+        origin
+    );
+    assert_eq!(seed::load(&empty).unwrap().rows.len(), 0);
+    let batch = src.commit(&[set(b"k", b"v")]).unwrap();
+    let manifest = src
+        .export_seed_at(
+            &head,
+            1,
+            Some((batch.point.timeline.clone(), batch.point.lsn)),
+        )
+        .unwrap();
+    assert_eq!(manifest.point, batch.point);
+    assert_eq!(seed::load(&head).unwrap().rows.len(), 1);
+}
+
+#[test]
+fn export_seed_cli_at_point_round_trips_through_seed_check_and_init_standby() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source");
+    Primary::create(&source, id("cli")).unwrap();
+    let main = Service::start("primary", &source, &[]);
+    let src = main.client();
+    let first = src.commit(&[set(b"a", b"one")]).unwrap();
+    src.commit(&[set(b"a", b"two"), set(b"b", b"two")]).unwrap();
+    let package = fixture.path("seed");
+    let output = ok(&[
+        "export-seed",
+        &main.address.to_string(),
+        path(&package),
+        "1",
+        "at",
+        "cli",
+        "1",
+    ]);
+    assert!(
+        output.contains(&format!("point={}", first.point)),
+        "{output}"
+    );
+    let check = ok(&["seed-check", path(&package)]);
+    assert!(
+        check.starts_with(&format!("point={}", first.point)),
+        "{check}"
+    );
+    assert!(check.contains("complete=true"), "{check}");
+    let replica = fixture.path("replica");
+    ok(&["init-standby", path(&replica), "cli-reader", path(&package)]);
+    let reader = Service::start("standby", &replica, &[]);
+    let dst = reader.client();
+    assert_eq!(
+        dst.read(&Query::exact(None, b"a".into()).unwrap())
+            .unwrap()
+            .get(b"a"),
+        Some(b"one".as_slice())
+    );
+    let rejected = fixture.path("rejected");
+    let out = run(&[
+        "export-seed",
+        &main.address.to_string(),
+        path(&rejected),
+        "1",
+        "at",
+        "cli",
+        "99",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!rejected.exists());
+}
+
+#[test]
+fn concurrent_commits_during_export_do_not_change_the_requested_point() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source");
+    Primary::create(&source, id("race")).unwrap();
+    let main = Service::start("primary", &source, &[]);
+    let src = main.client();
+    let mut target = None;
+    for index in 0..40u8 {
+        let batch = src
+            .commit(&[set(b"k", format!("v{index}").as_bytes())])
+            .unwrap();
+        if index == 20 {
+            target = Some(batch.point.clone());
+        }
+    }
+    let target = target.unwrap();
+    let package = fixture.path("race");
+    let expected = src
+        .read(&Query::exact(Some((target.timeline.clone(), target.lsn)), b"k".into()).unwrap())
+        .unwrap()
+        .get(b"k")
+        .map(<[u8]>::to_vec);
+
+    // Keep committing at the source while the historical export is in flight.
+    let address = main.address;
+    let writer = std::thread::spawn(move || {
+        let src = replicaweir::transport::Client::new(address).unwrap();
+        for index in 0..80u8 {
+            src.commit(&[set(b"w", format!("{index}").as_bytes())])
+                .unwrap();
+        }
+    });
+    let address = main.address;
+    let at = (target.timeline.clone(), target.lsn);
+    let destination = package.clone();
+    let manifest = std::thread::spawn(move || {
+        replicaweir::transport::Client::new(address)
+            .unwrap()
+            .export_seed_at(&destination, 1, Some(at))
+    })
+    .join()
+    .unwrap()
+    .unwrap();
+    writer.join().unwrap();
+
+    assert_eq!(manifest.point, target);
+    let snapshot = seed::load(&package).unwrap();
+    assert_eq!(snapshot.point, target);
+    assert_eq!(
+        snapshot.rows.get(b"k".as_slice()).map(Vec::as_slice),
+        expected.as_deref()
+    );
+    assert!(!snapshot.rows.contains_key(b"w".as_slice()));
+
+    // A standby seeded at the historical point catches up through every
+    // batch the concurrent writer added after it.
+    let replica = fixture.path("replica");
+    let follower = FollowerId::new("race-reader").unwrap();
+    Standby::create(&replica, follower, &package).unwrap();
+    let reader = Service::start("standby", &replica, &[]);
+    ok(&[
+        "follow",
+        &reader.address.to_string(),
+        &main.address.to_string(),
+        "15",
+        "20",
+        "20",
+        "0",
+    ]);
+    drop(reader);
+    let node = Standby::open(&replica).unwrap();
+    let head = main.client().primary_status().unwrap().head;
+    assert_eq!(node.progress().durable, head);
+    assert_eq!(node.progress().applied, head);
+    assert_eq!(node.progress().base, target);
+    let expected_rows = main
+        .client()
+        .read(&Query::exact(None, b"w".into()).unwrap());
+    let expected_rows = expected_rows.unwrap();
+    assert_eq!(expected_rows.get(b"w"), Some(b"79".as_slice()));
+    assert_eq!(node.snapshot().point, head);
 }
 
 #[test]

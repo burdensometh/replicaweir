@@ -34,7 +34,7 @@ const HELP: &str = "ReplicaWeir v1 local database replication
   standby-status ADDRESS
   source-ack ADDRESS FOLLOWER
   read ADDRESS [latest | at TIMELINE LSN] [all | key HEX | range LOWER UPPER LIMIT]
-  export-seed ADDRESS PACKAGE [CHUNK_ROWS]
+  export-seed ADDRESS PACKAGE [CHUNK_ROWS] [at TIMELINE LSN]
   seed-check PACKAGE
   init-standby ROOT FOLLOWER PACKAGE
   window-write FILE ENTRIES
@@ -142,8 +142,16 @@ pub fn dispatch(values: &[String]) -> Result<()> {
             let chunks = args
                 .optional_number("chunk rows")?
                 .unwrap_or(seed::DEFAULT_CHUNK_ROWS);
+            let at = match args.optional() {
+                None => None,
+                Some("at") => Some((
+                    TimelineId::new(args.take("seed timeline")?)?,
+                    args.number("seed LSN")?,
+                )),
+                Some(_) => return Err(Error::Invalid("expected at TIMELINE LSN".into())),
+            };
             args.finish()?;
-            let manifest = client.export_seed(path, chunks)?;
+            let manifest = client.export_seed_at(path, chunks, at)?;
             format!(
                 "seed={} point={} rows={} chunks={}",
                 path.display(),

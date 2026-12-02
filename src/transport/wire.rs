@@ -140,6 +140,7 @@ pub enum Request {
     AckStatus(FollowerId),
     Seed {
         chunk_rows: usize,
+        at: Option<(TimelineId, u64)>,
     },
     Fence(crate::timeline::Handoff),
     HandoffStatus,
@@ -184,9 +185,17 @@ pub fn read_request(input: &mut impl Read) -> Result<Request> {
         }
         "ack" => Request::Ack(Ack::decode(&codec::unhex(lines.take()?)?)?),
         "ack-status" => Request::AckStatus(FollowerId::new(lines.take()?)?),
-        "seed" => Request::Seed {
-            chunk_rows: codec::number(lines.take()?, "chunk rows")?,
-        },
+        "seed" => {
+            let chunk_rows = codec::number(lines.take()?, "chunk rows")?;
+            let at = match lines.optional() {
+                None => None,
+                Some(selection) => {
+                    let [timeline, lsn] = codec::fields(selection)?;
+                    Some((TimelineId::new(timeline)?, codec::number(lsn, "seed LSN")?))
+                }
+            };
+            Request::Seed { chunk_rows, at }
+        }
         "fence" => Request::Fence(Handoff::decode(&codec::unhex(lines.take()?)?)?),
         "handoff-status" => Request::HandoffStatus,
         "read" => {

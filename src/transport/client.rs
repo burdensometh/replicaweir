@@ -6,7 +6,7 @@ use super::{
 use crate::{
     Error, Result, codec,
     inspect::{Page, PageRequest, Query, ReadResult},
-    model::{Batch, Lsn, MAX_BATCH_BYTES, Mutation, Point},
+    model::{Batch, Lsn, MAX_BATCH_BYTES, Mutation, Point, TimelineId},
     primary::{PrimaryStatus, ack::Ack},
     seed,
     standby::Progress,
@@ -155,13 +155,36 @@ impl Client {
     }
 
     pub fn export_seed(self, destination: &Path, chunk_rows: usize) -> Result<seed::Manifest> {
-        let mut stream = self.start("seed", &format!("{chunk_rows}\n"))?;
+        self.export_seed_at(destination, chunk_rows, None)
+    }
+
+    /// Exports a seed package fixed at a retained source point. With `at`
+    /// set, the manifest, chunks and row digest all describe that exact
+    /// commit point rather than the current source head.
+    pub fn export_seed_at(
+        self,
+        destination: &Path,
+        chunk_rows: usize,
+        at: Option<(TimelineId, Lsn)>,
+    ) -> Result<seed::Manifest> {
+        let details = match &at {
+            None => format!("{chunk_rows}\n"),
+            Some((timeline, lsn)) => format!("{chunk_rows}\n{timeline}\t{lsn}\n"),
+        };
+        let mut stream = self.start("seed", &details)?;
         let reply = wire::reply(&mut stream)?;
         if reply.kind != "seed" || reply.parts == 0 {
             return Err(Error::Corrupt("missing seed reply".into()));
         }
         let manifest =
             seed::Manifest::decode(&wire::receive(&mut stream, seed::MAX_MANIFEST_BYTES)?)?;
+        if let Some((timeline, lsn)) = &at
+            && (&manifest.point.timeline, manifest.point.lsn) != (timeline, *lsn)
+        {
+            return Err(Error::Corrupt(
+                "source exported a seed for a different point".into(),
+            ));
+        }
         if reply.parts != manifest.chunks.len() + 1 {
             return Err(Error::Corrupt("wrong seed reply length".into()));
         }

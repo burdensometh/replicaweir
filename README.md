@@ -28,15 +28,19 @@ $RW init-primary var/source main
 $RW serve-primary var/source 127.0.0.1:8200
 ```
 
-From another terminal, send a batch and export its current point. Values and keys use lowercase hexadecimal, including an empty argument for an empty value. Each `commit` groups all listed operations into one visible batch.
+From another terminal, send a batch and export its current point. Values and keys use lowercase hexadecimal, including an empty argument for an empty value. Each `commit` groups all listed operations into one visible batch. A second commit then lets `export-seed ... at` name an older retained point for a replay drill.
 
 ```sh
 $RW commit 127.0.0.1:8200 put 61 31 put 62 32
 $RW export-seed 127.0.0.1:8200 var/seed 1
+$RW commit 127.0.0.1:8200 put 61 33
+$RW export-seed 127.0.0.1:8200 var/seed-at-1 1 at main 1
 $RW seed-check var/seed
 $RW init-standby var/replica replica-a var/seed
 $RW serve-standby var/replica 127.0.0.1:8201
 ```
+
+`export-seed` may name a retained commit point with a trailing `at TIMELINE LSN`. The manifest header, chunk boundaries and row digest then describe that exact commit point, and commits that arrive while the package is being written do not change its contents. A point ahead of the source head, below the retained base, or on another timeline fails without publishing the destination directory. A standby initialized from such a package resumes from the batch following the named point.
 
 From a third terminal, advance and inspect both frontiers. The initial zero apply limit receives durable batches while the read point stays fixed. `sync` transfers one window and publishes a cumulative receipt. `apply` is local only. A later `sync` sends the updated receipt, and `follow` drives repeated windows toward its initial source head.
 

@@ -156,6 +156,26 @@ impl Primary {
         self.log.replay(base, lsn)
     }
 
+    /// Returns the rows at a retained commit point on the source timeline.
+    /// The fixed snapshot is taken while the source writer is locked, so later
+    /// commits cannot change an export that is already in progress.
+    pub fn seed_snapshot_at(&self, timeline: &TimelineId, lsn: Lsn) -> Result<Snapshot> {
+        let head = &self.current.point;
+        head.require_timeline(timeline)?;
+        if lsn > head.lsn {
+            return Err(Error::Scope(format!(
+                "seed point {timeline}:{lsn} is ahead of source head {head}"
+            )));
+        }
+        if lsn == head.lsn {
+            return Ok(self.current.clone());
+        }
+        // A point below the base is not retained, and replay would report the
+        // same range only after loading rows. Name the retained range here.
+        self.log.point(lsn)?;
+        self.snapshot_at(lsn)
+    }
+
     pub fn record_ack(&mut self, ack: Ack) -> Result<Ack> {
         ack.validate()?;
         self.log.verify(&ack.durable)?;
