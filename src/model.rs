@@ -167,10 +167,29 @@ pub struct Batch {
     pub previous: Digest,
     pub committed_ms: u64,
     pub operations: Vec<Mutation>,
+    /// Set when this batch publishes a previously prepared transaction.
+    /// Ordinary commits leave it empty and keep the historical v1 encoding.
+    pub transaction: Option<TxnRef>,
+}
+
+/// Reference from a committed batch back to its prepared transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxnRef {
+    pub txid: String,
+    pub digest: Digest,
 }
 
 impl Batch {
     pub fn new(previous: &Point, committed_ms: u64, operations: Vec<Mutation>) -> Result<Self> {
+        Self::new_transaction(previous, committed_ms, operations, None)
+    }
+
+    pub fn new_transaction(
+        previous: &Point,
+        committed_ms: u64,
+        operations: Vec<Mutation>,
+        transaction: Option<TxnRef>,
+    ) -> Result<Self> {
         validate_batch(&operations)?;
         let mut batch = Self {
             point: Point {
@@ -181,6 +200,7 @@ impl Batch {
             previous: previous.chain,
             committed_ms,
             operations,
+            transaction,
         };
         batch.point.chain = batch.calculate_chain();
         Ok(batch)
@@ -197,6 +217,13 @@ impl Batch {
         );
         for operation in &self.operations {
             out.push_str(&operation.encode());
+        }
+        if let Some(reference) = &self.transaction {
+            out.push_str(&format!(
+                "txn\t{}\t{}\n",
+                codec::hex(reference.txid.as_bytes()),
+                reference.digest
+            ));
         }
         out
     }
@@ -225,20 +252,42 @@ impl Batch {
         let operations = (0..count)
             .map(|_| Mutation::decode(lines.take()?))
             .collect::<Result<Vec<_>>>()?;
-        let [label, chain] = lines.row()?;
-        if label != "chain" {
-            return Err(Error::Corrupt("missing batch chain".into()));
-        }
+        // Optional extension lines (currently only the prepared-transaction
+        // reference) precede the chain line. Plain batches keep the old layout.
+        let mut transaction = None;
+        let chain = loop {
+            let line = lines.take()?;
+            let label = line.split('\t').next().unwrap_or_default();
+            if label == "chain" {
+                let [_, value] = codec::fields(line)?;
+                break codec::parse_digest(value)?;
+            }
+            if label != "txn" {
+                return Err(Error::Corrupt("unknown batch extension".into()));
+            }
+            if transaction.is_some() {
+                return Err(Error::Corrupt("duplicate transaction reference".into()));
+            }
+            let [_, txid, digest] = codec::fields(line)?;
+            let txid = String::from_utf8(codec::unhex(txid)?)
+                .map_err(|_| Error::Corrupt("transaction id is not UTF-8".into()))?;
+            let _ = crate::txn::TxnId::new(&txid)?;
+            transaction = Some(TxnRef {
+                txid,
+                digest: codec::parse_digest(digest)?,
+            });
+        };
         lines.finish()?;
         let batch = Self {
             point: Point {
                 timeline: TimelineId::new(timeline)?,
                 lsn: codec::number(lsn, "LSN")?,
-                chain: codec::parse_digest(chain)?,
+                chain,
             },
             previous: codec::parse_digest(previous)?,
             committed_ms: codec::number(clock, "commit clock")?,
             operations,
+            transaction,
         };
         if batch.point.lsn == 0 || batch.calculate_chain() != batch.point.chain {
             return Err(Error::Corrupt(format!("invalid chain at {}", batch.point)));

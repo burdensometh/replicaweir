@@ -66,6 +66,22 @@ $RW serve-primary var/replica 127.0.0.1:8202
 
 `fence` permanently disables writes to the old source before issuing a receipt. `promote` checks the live source holds that durable receipt and checks the local applied point. The new root inherits the rows and starts a child timeline at the fork LSN. New batches start at its next LSN. Repeating the same promote invocation recovers an interrupted role transition. The source remains readable and can be restarted at its previous address for proof verification.
 
+## Prepared transactions
+
+A multi-key write can be durably accepted before it is visible, then resolved by the same business request.
+
+```sh
+$RW prepare 127.0.0.1:8200 order-42 put 61 31 delete 62
+$RW read 127.0.0.1:8200 latest key 61          # prepared row stays invisible
+$RW commit-txn 127.0.0.1:8200 order-42         # whole write-set appears at once
+$RW abort-txn 127.0.0.1:8200 order-43          # an aborted set never appears
+$RW txn-status 127.0.0.1:8200 order-42
+```
+
+Prepared records live in a separate hash-chained side log (`txn/`), never in the WAL, so they are invisible to ordinary reads on both primary and standby while open. A commit appends one WAL batch carrying the whole write-set and a decision record; an abort only records the decision. A transaction reaches exactly one terminal state. Re-sending the same prepare, or the same decision, returns the stored record; a conflicting outcome or a different write-set on the same id is rejected. `primary-status` and `standby-status` report the side frontier and open-prepare count.
+
+The side log is replicated by `sync`/`follow` independently of WAL windows and is carried inside seeds, so unresolved write-sets survive log retention, standby bootstrap and restart. On handoff every open prepare must hold its complete write-set and every commit decision its WAL batch; a replica with only prepare shells (the shell flag set and no operations) cannot be promoted. After promotion the new primary inherits the side log and can decide the inherited transactions, including on its child timeline. If a decision is durable but its WAL batch was lost, reopening the primary rolls the commit forward to the exact original point using the write-set and commit clock stored in the decision.
+
 ## v1 persistence and fault controls
 
 The v1 formats are written and read during normal operation. Primary and standby journal segments are immutable per-batch files. The applied frontier, role, lineages, handoff and per-follower cumulative receipts are separately checksummed records. A seed directory contains an ordered manifest and a complete set of checksummed row chunks. The standby accepts a seed at a retained historical point and follows subsequent batches. The v1 window configuration stores entry count. See [v1 formats](docs/v1.md).

@@ -2,6 +2,7 @@ use crate::{
     Error, Result,
     codec::{self, Digest, Lines},
     model::{self, Point, Rows, Snapshot},
+    txn::{SidePoint, SideRecord, MAX_SEED_PREPARES},
 };
 use std::fmt::Write;
 
@@ -23,12 +24,24 @@ pub struct ChunkInfo {
     pub digest: Digest,
 }
 
+/// Descriptor for one transaction side record bundled in a seed package. The
+/// seed must carry every write-set still unresolved at the seed point so a new
+/// standby can later decide those transactions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxnRecordInfo {
+    pub seq: u64,
+    pub bytes: usize,
+    pub digest: Digest,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub point: Point,
     pub row_count: usize,
     pub row_digest: Digest,
     pub chunks: Vec<ChunkInfo>,
+    pub transactions: Vec<TxnRecordInfo>,
+    pub side: SidePoint,
 }
 
 impl Manifest {
@@ -52,6 +65,17 @@ impl Manifest {
                 chunk.digest
             )
             .expect("writing to string");
+        }
+        writeln!(
+            out,
+            "txn\t{}\t{}",
+            self.side.encode_fields(),
+            self.transactions.len()
+        )
+        .expect("writing to string");
+        for record in &self.transactions {
+            writeln!(out, "{}\t{}\t{}", record.seq, record.bytes, record.digest)
+                .expect("writing to string");
         }
         codec::seal(&out)
     }
@@ -100,6 +124,46 @@ impl Manifest {
             }
             chunks.push(chunk);
         }
+        let [label, side_seq, side_chain, txn_count] = lines.row()?;
+        if label != "txn" {
+            return Err(Error::Corrupt(
+                "seed manifest missing its transaction section".into(),
+            ));
+        }
+        let side = SidePoint::decode_fields(&format!("{side_seq}\t{side_chain}"))?;
+        let txn_count: usize = codec::number(txn_count, "transaction count")?;
+        if txn_count > MAX_SEED_PREPARES {
+            return Err(Error::Corrupt(
+                "seed carries too many transaction records".into(),
+            ));
+        }
+        let mut transactions = Vec::with_capacity(txn_count);
+        let mut expected_seq = 1;
+        for _ in 0..txn_count {
+            let [seq, bytes, digest] = lines.row()?;
+            let seq = codec::number(seq, "transaction sequence")?;
+            if seq != expected_seq {
+                return Err(Error::Corrupt(
+                    "seed transaction records are not contiguous".into(),
+                ));
+            }
+            expected_seq += 1;
+            transactions.push(TxnRecordInfo {
+                seq,
+                bytes: codec::number(bytes, "transaction record bytes")?,
+                digest: codec::parse_digest(digest)?,
+            });
+        }
+        if txn_count == 0 && side != SidePoint::default() {
+            return Err(Error::Corrupt(
+                "seed side frontier is non-zero without transaction records".into(),
+            ));
+        }
+        if txn_count != 0 && side.seq != expected_seq - 1 {
+            return Err(Error::Corrupt(
+                "seed side frontier disagrees with its transaction records".into(),
+            ));
+        }
         lines.finish()?;
         if total != codec::number(row_count, "seed rows")? {
             return Err(Error::Corrupt(
@@ -111,6 +175,8 @@ impl Manifest {
             row_count: total,
             row_digest: codec::parse_digest(row_digest)?,
             chunks,
+            transactions,
+            side,
         })
     }
 }
@@ -121,7 +187,11 @@ pub fn chunk_name(index: usize) -> String {
 
 type Entry<'a> = (&'a Vec<u8>, &'a Vec<u8>);
 
-pub fn encode(snapshot: &Snapshot, chunk_rows: usize) -> Result<(Manifest, Vec<Vec<u8>>)> {
+pub fn encode(
+    snapshot: &Snapshot,
+    chunk_rows: usize,
+    side_records: &[SideRecord],
+) -> Result<(Manifest, Vec<Vec<u8>>)> {
     if !(1..=MAX_CHUNK_ROWS).contains(&chunk_rows) {
         return Err(Error::Invalid(format!(
             "chunk rows must be in 1..={MAX_CHUNK_ROWS}"
@@ -130,6 +200,11 @@ pub fn encode(snapshot: &Snapshot, chunk_rows: usize) -> Result<(Manifest, Vec<V
     if snapshot.rows.len().div_ceil(chunk_rows) > MAX_CHUNKS {
         return Err(Error::Invalid(
             "too many seed chunks; use a larger chunk".into(),
+        ));
+    }
+    if side_records.len() > MAX_SEED_PREPARES {
+        return Err(Error::Invalid(
+            "too many transaction records for a seed package".into(),
         ));
     }
     let mut chunks = Vec::new();
@@ -154,11 +229,33 @@ pub fn encode(snapshot: &Snapshot, chunk_rows: usize) -> Result<(Manifest, Vec<V
     if !rows.is_empty() {
         push_chunk(&mut chunks, &mut metadata, &rows);
     }
+    let mut transactions = Vec::with_capacity(side_records.len());
+    let mut expected_seq = 1;
+    for record in side_records {
+        if record.seq() != expected_seq {
+            return Err(Error::Corrupt(
+                "seed transaction side log is not a contiguous prefix".into(),
+            ));
+        }
+        expected_seq += 1;
+        let bytes = record.encode();
+        transactions.push(TxnRecordInfo {
+            seq: record.seq(),
+            bytes: bytes.len(),
+            digest: codec::digest(&bytes),
+        });
+    }
+    let side = side_records.last().map_or(SidePoint::default(), |record| SidePoint {
+        seq: record.seq(),
+        chain: record.chain(),
+    });
     let manifest = Manifest {
         point: snapshot.point.clone(),
         row_count: snapshot.rows.len(),
         row_digest: snapshot.row_digest(),
         chunks: metadata,
+        transactions,
+        side,
     };
     Ok((manifest, chunks))
 }
@@ -178,7 +275,7 @@ fn push_chunk(chunks: &mut Vec<Vec<u8>>, metadata: &mut Vec<ChunkInfo>, rows: &[
         bytes: bytes.len(),
         digest: codec::digest(&bytes),
     });
-    chunks.push(bytes);
+    chunks.push(bytes)
 }
 
 pub fn decode_chunk(info: &ChunkInfo, data: &[u8]) -> Result<Rows> {

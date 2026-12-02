@@ -71,6 +71,31 @@ pub fn synchronize(
         received += usize::from(standby.receive(batch)?);
         fault.check(Stage::AfterReceive)?;
     }
+    // Transaction side records are replicated independently of WAL windows so
+    // a prepare (which never produces a batch) still reaches every standby.
+    let mut side_received = 0;
+    let mut side_cursor = prior.side;
+    loop {
+        let (head, records) = source
+            .side_window(&side_cursor)
+            .map_err(network_failure)?;
+        if records.is_empty() {
+            if head != side_cursor {
+                return Err(Error::Conflict(
+                    "source side window skipped past its frontier".into(),
+                ));
+            }
+            break;
+        }
+        side_received += standby.receive_side(&records)?;
+        side_cursor = records
+            .last()
+            .expect("non-empty side window")
+            .into();
+        if side_cursor.seq >= head.seq {
+            break;
+        }
+    }
     let applied = standby.apply(apply_limit, fault)?;
     let progress = standby.progress();
     fault.check(Stage::BeforeAck)?;
@@ -82,6 +107,7 @@ pub fn synchronize(
         source: status.head,
         received,
         applied,
+        side_received,
         progress,
     })
 }

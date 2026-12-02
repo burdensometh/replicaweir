@@ -3,6 +3,7 @@ use crate::{
     codec::{self, Lines, MAX_FRAME},
     model::{Mutation, Point, TimelineId},
     timeline::FollowerId,
+    txn::{SidePoint, SideRecord, TxnId},
 };
 use std::{
     io::{self, Read, Write},
@@ -152,6 +153,15 @@ pub enum Request {
         max_apply: usize,
     },
     ReplicaApply(usize),
+    Prepare {
+        txid: TxnId,
+        operations: Vec<Mutation>,
+    },
+    CommitTxn(TxnId, Option<crate::codec::Digest>),
+    AbortTxn(TxnId, Option<crate::codec::Digest>),
+    TxnStatus(TxnId),
+    SideWindow(SidePoint),
+    ReplicaSide(Vec<SideRecord>),
 }
 
 pub fn read_request(input: &mut impl Read) -> Result<Request> {
@@ -227,10 +237,51 @@ pub fn read_request(input: &mut impl Read) -> Result<Request> {
             }
         }
         "apply" => Request::ReplicaApply(codec::number(lines.take()?, "apply limit")?),
+        "prepare" => {
+            let txid = TxnId::new(lines.take()?)?;
+            let count: usize = codec::number(lines.take()?, "operation count")?;
+            if !(1..=crate::model::MAX_OPS).contains(&count) {
+                return Err(Error::Invalid("invalid prepare operation count".into()));
+            }
+            let operations = (0..count)
+                .map(|_| Mutation::decode(lines.take()?))
+                .collect::<Result<Vec<_>>>()?;
+            Request::Prepare { txid, operations }
+        }
+        "commit-txn" => {
+            let txid = TxnId::new(lines.take()?)?;
+            let digest = parse_optional_digest(lines.take()?)?;
+            Request::CommitTxn(txid, digest)
+        }
+        "abort-txn" => {
+            let txid = TxnId::new(lines.take()?)?;
+            let digest = parse_optional_digest(lines.take()?)?;
+            Request::AbortTxn(txid, digest)
+        }
+        "txn-status" => Request::TxnStatus(TxnId::new(lines.take()?)?),
+        "side-window" => Request::SideWindow(SidePoint::decode_fields(lines.take()?)?),
+        "side-deliver" => {
+            let count: usize = codec::number(lines.take()?, "side record count")?;
+            if !(1..=crate::txn::MAX_SIDE_WINDOW).contains(&count) {
+                return Err(Error::Invalid("invalid side record count".into()));
+            }
+            let records = (0..count)
+                .map(|_| SideRecord::decode(codec::unhex(lines.take()?)?.as_slice()))
+                .collect::<Result<Vec<_>>>()?;
+            Request::ReplicaSide(records)
+        }
         command => return Err(Error::Invalid(format!("unknown request {command:?}"))),
     };
     lines.finish()?;
     Ok(request)
+}
+
+fn parse_optional_digest(token: &str) -> Result<Option<crate::codec::Digest>> {
+    if token == "-" {
+        Ok(None)
+    } else {
+        Ok(Some(codec::parse_digest(token)?))
+    }
 }
 
 pub fn is_closed(error: &Error) -> bool {

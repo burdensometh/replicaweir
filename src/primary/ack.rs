@@ -4,6 +4,7 @@ use crate::{
     disk,
     model::Point,
     timeline::FollowerId,
+    txn::SidePoint,
 };
 use std::{
     collections::BTreeMap,
@@ -16,6 +17,7 @@ pub struct Ack {
     pub follower: FollowerId,
     pub durable: Point,
     pub applied: Point,
+    pub side: SidePoint,
 }
 
 impl Ack {
@@ -32,15 +34,18 @@ impl Ack {
     }
 
     fn dominates(&self, previous: &Self) -> bool {
-        self.durable.lsn >= previous.durable.lsn && self.applied.lsn >= previous.applied.lsn
+        self.durable.lsn >= previous.durable.lsn
+            && self.applied.lsn >= previous.applied.lsn
+            && self.side.seq >= previous.side.seq
     }
 
     pub fn encode(&self) -> Vec<u8> {
         codec::seal(&format!(
-            "RW-ACK-v1\n{}\n{}\n{}\n",
+            "RW-ACK-v1\n{}\n{}\n{}\n{}\n",
             self.follower,
             codec::point_fields(&self.durable),
-            codec::point_fields(&self.applied)
+            codec::point_fields(&self.applied),
+            self.side.encode_fields()
         ))
     }
 
@@ -51,6 +56,7 @@ impl Ack {
             follower: FollowerId::new(lines.take()?)?,
             durable: codec::tuple_point(lines.row()?)?,
             applied: codec::tuple_point(lines.row()?)?,
+            side: SidePoint::decode_fields(lines.take()?)?,
         };
         lines.finish()?;
         record.validate()?;

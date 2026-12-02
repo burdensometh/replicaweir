@@ -4,6 +4,7 @@ pub mod seed;
 pub mod standby;
 pub mod timeline;
 pub mod transport;
+pub mod txn;
 
 pub mod codec;
 pub mod disk;

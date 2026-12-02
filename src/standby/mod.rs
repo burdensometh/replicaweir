@@ -9,9 +9,12 @@ use crate::{
     primary::{ack::Ack, journal::Journal},
     seed,
     timeline::{self, FollowerId, Handoff, Role},
+    txn::{DecisionKind, Registry, SideLog, SidePoint, SideRecord},
 };
 use apply::Applied;
 use std::path::{Path, PathBuf};
+
+const TXN_DIR: &str = "txn";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Progress {
@@ -19,6 +22,8 @@ pub struct Progress {
     pub base: Point,
     pub durable: Point,
     pub applied: Point,
+    pub side: SidePoint,
+    pub open_prepares: usize,
     pub last_applied_ms: u64,
     pub role: Role,
 }
@@ -29,6 +34,7 @@ impl Progress {
             follower: self.follower.clone(),
             durable: self.durable.clone(),
             applied: self.applied.clone(),
+            side: self.side,
         }
     }
 
@@ -41,6 +47,8 @@ pub struct Standby {
     root: PathBuf,
     follower: FollowerId,
     inbox: Journal,
+    side: SideLog,
+    registry: Registry,
     base: Snapshot,
     current: Snapshot,
     applied: Applied,
@@ -52,11 +60,17 @@ pub struct Standby {
 impl Standby {
     pub fn create(root: &Path, follower: FollowerId, package: &Path) -> Result<Progress> {
         let snapshot = seed::load(package)?;
-        Self::install(root, follower, &snapshot)?;
+        let seed_side = seed::load_side(package)?;
+        Self::install(root, follower, &snapshot, seed_side)?;
         Ok(Self::open(root)?.progress())
     }
 
-    pub fn install(root: &Path, follower: FollowerId, snapshot: &Snapshot) -> Result<()> {
+    pub fn install(
+        root: &Path,
+        follower: FollowerId,
+        snapshot: &Snapshot,
+        side_records: Vec<SideRecord>,
+    ) -> Result<()> {
         disk::stage_directory(root, |stage| {
             disk::publish(
                 &stage.join("node.v1"),
@@ -64,6 +78,11 @@ impl Standby {
             )?;
             seed::write(&stage.join("base"), snapshot, seed::DEFAULT_CHUNK_ROWS)?;
             Journal::create(&stage.join("inbox"))?;
+            SideLog::create(&stage.join(TXN_DIR))?;
+            let mut side = SideLog::open(&stage.join(TXN_DIR))?;
+            for record in &side_records {
+                side.append(record)?;
+            }
             Applied {
                 point: snapshot.point.clone(),
                 changed_ms: model::epoch_ms(),
@@ -78,6 +97,10 @@ impl Standby {
         let follower = read_id(root)?;
         let base = seed::load(&root.join("base"))?;
         let inbox = Journal::open(&root.join("inbox"), &base.point)?;
+        let side = SideLog::open(&root.join(TXN_DIR))?;
+        let registry = Registry::replay(&side.all_records()?)?;
+        registry.require_complete()?;
+        Self::verify_side_consistency(&inbox, &registry, &base.point)?;
         let applied = Applied::read(root)?;
         inbox.verify(&applied.point)?;
         apply::check_interval(inbox.head(), &applied.point)?;
@@ -98,6 +121,8 @@ impl Standby {
             root: root.to_path_buf(),
             follower,
             inbox,
+            side,
+            registry,
             base,
             current,
             applied,
@@ -107,12 +132,68 @@ impl Standby {
         })
     }
 
+    /// Cross-check replicated decision records against the durable inbox.
+    /// Commit decisions whose WAL point is already retained must match it;
+    /// decisions ahead of the inbox are left for a later sync to close.
+    fn verify_side_consistency(
+        inbox: &Journal,
+        registry: &Registry,
+        base: &Point,
+    ) -> Result<()> {
+        for entry in registry.all() {
+            if let Some(decision) = &entry.decision
+                && decision.kind == DecisionKind::Commit
+            {
+                let point = decision.committed_point()?;
+                if point.timeline != base.timeline {
+                    // A decision inherited across a fork lands on another
+                    // timeline and has no batch in this node's inbox.
+                    continue;
+                }
+                if point.lsn <= inbox.head().lsn && point.lsn > base.lsn {
+                    inbox.verify(&point)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Promotion gate: every open prepare must hold its complete write-set
+    /// locally, and every commit decision on the local timeline must have its
+    /// WAL batch durably received. A replica carrying only prepare shells, or
+    /// missing a committed batch, cannot pass.
+    pub(crate) fn require_handoff_ready(&self, anchor: &Point) -> Result<()> {
+        self.registry.require_complete()?;
+        for entry in self.registry.all() {
+            if let Some(decision) = &entry.decision
+                && decision.kind == DecisionKind::Commit
+            {
+                let point = decision.committed_point()?;
+                if point.timeline != anchor.timeline {
+                    continue;
+                }
+                if point.lsn > anchor.lsn {
+                    return Err(Error::Corrupt(format!(
+                        "commit decision for {} is ahead of the handoff anchor",
+                        entry.prepare.txid
+                    )));
+                }
+                if point.lsn > self.base.point.lsn {
+                    self.inbox.verify(&point)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn progress(&self) -> Progress {
         Progress {
             follower: self.follower.clone(),
             base: self.base.point.clone(),
             durable: self.inbox.head().clone(),
             applied: self.applied.point.clone(),
+            side: self.side.head(),
+            open_prepares: self.registry.open_count(),
             last_applied_ms: self.applied.changed_ms,
             role: self.role.clone(),
         }
@@ -139,6 +220,61 @@ impl Standby {
 
     pub fn journal_reads(&self) -> u64 {
         self.inbox.read_count()
+    }
+
+    pub fn side_head(&self) -> SidePoint {
+        self.side.head()
+    }
+
+    pub fn side_window(&self, after: &SidePoint, credit: usize) -> Result<Vec<SideRecord>> {
+        self.side.between(after, credit)
+    }
+
+    /// Durably accept transaction side records. Idempotent retries of already
+    /// durable records are acknowledged without touching storage; any gap,
+    /// chain break, timeline mismatch or malformed record is rejected.
+    pub fn receive_side(&mut self, records: &[SideRecord]) -> Result<usize> {
+        self.require_replica()?;
+        let mut added = 0;
+        for record in records {
+            if record.seq() <= self.side.head().seq {
+                let durable = self.side.read(record.seq())?;
+                if durable != *record {
+                    return Err(Error::Conflict(
+                        "conflicting repeat of durable transaction record".into(),
+                    ));
+                }
+                continue;
+            }
+            if record.seq() != self.side.head().seq + 1 {
+                return Err(Error::Conflict(
+                    "transaction records arrived with a side-log gap".into(),
+                ));
+            }
+            if let SideRecord::Prepare(prepare) = record {
+                if prepare.timeline != self.base.point.timeline {
+                    return Err(Error::Scope(
+                        "transaction record belongs to another timeline".into(),
+                    ));
+                }
+            }
+            if let SideRecord::Decision(decision) = record {
+                if decision.timeline != self.base.point.timeline {
+                    return Err(Error::Scope(
+                        "transaction decision belongs to another timeline".into(),
+                    ));
+                }
+            }
+            let result = self.side.append(record);
+            if matches!(result, Err(Error::Io(_))) {
+                self.requires_reopen = true;
+            }
+            result?;
+            self.registry.observe(record)?;
+            added += 1;
+        }
+        self.registry.require_complete()?;
+        Ok(added)
     }
 
     fn require_replica(&self) -> Result<()> {
@@ -215,6 +351,7 @@ impl Standby {
 
     pub(crate) fn promote(&mut self, handoff: &Handoff, fault: &mut Fault) -> Result<()> {
         let progress = self.progress();
+        self.require_handoff_ready(&progress.durable)?;
         timeline::promote(&self.root, &progress, self.snapshot(), handoff, fault)?;
         self.role = Role::Primary(handoff.clone());
         Ok(())

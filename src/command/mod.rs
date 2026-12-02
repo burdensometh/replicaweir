@@ -15,6 +15,7 @@ use replicaweir::{
     standby::Standby,
     timeline::{self, FollowerId, Handoff},
     transport::{self, Client, WindowConfig},
+    txn::TxnId,
 };
 use std::{
     fs::File,
@@ -30,6 +31,10 @@ const HELP: &str = "ReplicaWeir v1 local database replication
   serve-primary ROOT ADDRESS [drop-ack-reply-once]
   serve-standby ROOT ADDRESS
   commit ADDRESS (put KEY_HEX VALUE_HEX | delete KEY_HEX)...
+  prepare ADDRESS TXID (put KEY_HEX VALUE_HEX | delete KEY_HEX)...
+  commit-txn ADDRESS TXID [WRITESET_DIGEST]
+  abort-txn ADDRESS TXID [WRITESET_DIGEST]
+  txn-status ADDRESS TXID
   primary-status ADDRESS
   standby-status ADDRESS
   source-ack ADDRESS FOLLOWER
@@ -99,20 +104,36 @@ pub fn dispatch(values: &[String]) -> Result<()> {
         }
         "commit" => {
             let client = args.client()?;
-            let mut operations = Vec::new();
-            while let Some(operation) = args.optional() {
-                if operations.len() == replicaweir::model::MAX_OPS {
-                    return Err(Error::Invalid("too many operations".into()));
-                }
-                let key = codec::unhex(args.take("hex key")?)?;
-                let mutation = match operation {
-                    "put" => Mutation::Put(key, codec::unhex(args.take("hex value")?)?),
-                    "delete" => Mutation::Delete(key),
-                    _ => return Err(Error::Invalid(format!("unknown operation {operation}"))),
-                };
-                operations.push(mutation);
-            }
+            let operations = parse_operations(&mut args)?;
             batch(&client.commit(&operations)?)
+        }
+        "prepare" => {
+            let client = args.client()?;
+            let txid = TxnId::new(args.take("transaction id")?)?;
+            let operations = parse_operations(&mut args)?;
+            prepare(&client.prepare(&txid, &operations)?)
+        }
+        "commit-txn" | "abort-txn" => {
+            let client = args.client()?;
+            let txid = TxnId::new(args.take("transaction id")?)?;
+            let digest = match args.optional() {
+                None | Some("-") => None,
+                Some(value) => Some(codec::parse_digest(value)?),
+            };
+            args.finish()?;
+            let decision = if command == "commit-txn" {
+                client.commit_txn(&txid, digest)?
+            } else {
+                client.abort_txn(&txid, digest)?
+            };
+            decision_line(&decision)
+        }
+        "txn-status" => {
+            let client = args.client()?;
+            let txid = TxnId::new(args.take("transaction id")?)?;
+            args.finish()?;
+            let (prepare, decision) = client.txn_status(&txid)?;
+            txn_report(&prepare, decision.as_ref())
         }
         "primary-status" => {
             let client = args.client()?;
@@ -429,4 +450,21 @@ fn archive_kind(kind: &str) -> Result<inspect::ArchiveKind> {
             "archive kind must be primary or standby".into(),
         )),
     }
+}
+
+fn parse_operations(args: &mut Args<'_>) -> Result<Vec<Mutation>> {
+    let mut operations = Vec::new();
+    while let Some(operation) = args.optional() {
+        if operations.len() == replicaweir::model::MAX_OPS {
+            return Err(Error::Invalid("too many operations".into()));
+        }
+        let key = codec::unhex(args.take("hex key")?)?;
+        let mutation = match operation {
+            "put" => Mutation::Put(key, codec::unhex(args.take("hex value")?)?),
+            "delete" => Mutation::Delete(key),
+            _ => return Err(Error::Invalid(format!("unknown operation {operation}"))),
+        };
+        operations.push(mutation);
+    }
+    Ok(operations)
 }

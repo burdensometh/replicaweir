@@ -11,6 +11,7 @@ use crate::{
     seed,
     standby::Progress,
     timeline::{FollowerId, Handoff},
+    txn::{Decision, Prepare, SidePoint, SideRecord, TxnId},
 };
 use std::{
     net::{SocketAddr, TcpStream},
@@ -162,7 +163,7 @@ impl Client {
         }
         let manifest =
             seed::Manifest::decode(&wire::receive(&mut stream, seed::MAX_MANIFEST_BYTES)?)?;
-        if reply.parts != manifest.chunks.len() + 1 {
+        if reply.parts != manifest.chunks.len() + 1 + manifest.transactions.len() {
             return Err(Error::Corrupt("wrong seed reply length".into()));
         }
         let chunks = manifest
@@ -170,8 +171,125 @@ impl Client {
             .iter()
             .map(|info| wire::receive(&mut stream, info.bytes))
             .collect::<Result<Vec<_>>>()?;
-        seed::store(destination, &manifest, &chunks)?;
+        let side = manifest
+            .transactions
+            .iter()
+            .map(|info| {
+                let bytes = wire::receive(&mut stream, info.bytes)?;
+                SideRecord::decode(&bytes)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        seed::store_with_side(destination, &manifest, &chunks, &side)?;
         Ok(manifest)
+    }
+
+    pub fn prepare(self, txid: &TxnId, operations: &[Mutation]) -> Result<Prepare> {
+        crate::model::validate_batch(operations)?;
+        let details = format!(
+            "{txid}\n{}\n{}",
+            operations.len(),
+            operations
+                .iter()
+                .map(Mutation::encode)
+                .collect::<String>()
+        );
+        let prepare = types::decode_prepare(&self.request("prepare", &details, "prepare", 4_194_304)?)?;
+        if &prepare.txid != txid || prepare.operations != operations {
+            return Err(Error::Corrupt(
+                "prepare reply does not describe the submitted transaction".into(),
+            ));
+        }
+        Ok(prepare)
+    }
+
+    pub fn commit_txn(
+        self,
+        txid: &TxnId,
+        digest: Option<codec::Digest>,
+    ) -> Result<Decision> {
+        self.decision("commit-txn", txid, digest)
+    }
+
+    pub fn abort_txn(
+        self,
+        txid: &TxnId,
+        digest: Option<codec::Digest>,
+    ) -> Result<Decision> {
+        self.decision("abort-txn", txid, digest)
+    }
+
+    fn decision(
+        self,
+        command: &str,
+        txid: &TxnId,
+        digest: Option<codec::Digest>,
+    ) -> Result<Decision> {
+        let digest = digest.map_or("-".to_string(), |digest| digest.to_string());
+        let decision = types::decode_decision(
+            &self.request(command, &format!("{txid}\n{digest}\n"), "decision", 4_194_304)?,
+        )?;
+        if &decision.txid != txid {
+            return Err(Error::Corrupt(
+                "decision reply names another transaction".into(),
+            ));
+        }
+        Ok(decision)
+    }
+
+    pub fn txn_status(self, txid: &TxnId) -> Result<(Prepare, Option<Decision>)> {
+        let bytes = self.request(
+            "txn-status",
+            &format!("{txid}\n"),
+            "txn",
+            4_194_304,
+        )?;
+        let (returned, prepare, decision) = types::decode_txn(&bytes)?;
+        if &returned != txid {
+            return Err(Error::Corrupt(
+                "transaction status reply names another identity".into(),
+            ));
+        }
+        Ok((prepare, decision))
+    }
+
+    /// Pull transaction side records newer than `after` from a primary.
+    pub fn side_window(self, after: &SidePoint) -> Result<(SidePoint, Vec<SideRecord>)> {
+        let mut stream = self.start("side-window", &format!("{}\n", after.encode_fields()))?;
+        let reply = wire::reply(&mut stream)?;
+        if reply.kind != "side-window" {
+            return Err(Error::Corrupt("expected a side-window reply".into()));
+        }
+        let (head, entries) =
+            types::decode_side_window(&wire::receive(&mut stream, 1024)?)?;
+        if entries + 1 != reply.parts {
+            return Err(Error::Corrupt("wrong side-window reply length".into()));
+        }
+        let mut records = Vec::with_capacity(entries);
+        for _ in 0..entries {
+            records.push(SideRecord::decode(&wire::receive(
+                &mut stream,
+                4_194_304,
+            )?)?);
+        }
+        Ok((head, records))
+    }
+
+    /// Push transaction side records into a standby.
+    pub fn deliver_side(self, records: &[SideRecord]) -> Result<(usize, SidePoint)> {
+        if records.is_empty() || records.len() > crate::txn::MAX_SIDE_WINDOW {
+            return Err(Error::Invalid("side delivery window is out of range".into()));
+        }
+        let details = format!(
+            "{}\n{}\n",
+            records.len(),
+            records
+                .iter()
+                .map(|record| codec::hex(&record.encode()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let bytes = self.request("side-deliver", &details, "side-ack", 1024)?;
+        types::decode_side_ack(&bytes)
     }
 
     pub fn fence(self, grant: &Handoff) -> Result<Handoff> {

@@ -8,12 +8,14 @@ use crate::{
     model::Snapshot,
     primary::{self, Primary},
     standby::Progress,
+    txn::{SideLog, SideRecord},
 };
 use std::path::{Path, PathBuf};
 
 const ROLE: &str = "role.v1";
 const INTENT: &str = "promotion.v1";
 const PROMOTED: &str = "primary";
+const TXN_DIR: &str = "txn";
 
 pub(crate) fn create_role(root: &Path) -> Result<()> {
     disk::publish(&root.join(ROLE), &Role::Standby.encode())
@@ -82,6 +84,18 @@ pub(crate) fn promote(
             rows: snapshot.rows.clone(),
         };
         Primary::initialize(&destination, &lineage, &view)?;
+        // Hand the child every durable transaction record, including write-sets
+        // still open at the fork point, so the new writer can resume deciding
+        // prepared transactions. The side chain and sequence space continue
+        // unchanged across the fork.
+        let records = side_records(root)?;
+        let mut side = SideLog::open(&destination.join(TXN_DIR))?;
+        for record in records {
+            side.append(&record)?;
+        }
+        // Re-open the child through its full recovery path: decisions whose
+        // commit batch lands on the child timeline are reconciled here.
+        Primary::open_prepared(&destination)?;
     }
     fault.check(Stage::AfterPrimary)?;
     disk::replace(&root.join(ROLE), &Role::Primary(grant.clone()).encode())?;
@@ -114,4 +128,9 @@ pub(crate) fn verify_promoted(root: &Path, grant: &Handoff) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn side_records(root: &Path) -> Result<Vec<SideRecord>> {
+    let side = SideLog::open(&root.join(TXN_DIR))?;
+    side.all_records()
 }

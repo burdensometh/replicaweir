@@ -24,7 +24,7 @@ const MAX_CLIENTS: usize = 24;
 
 enum Response {
     Records(&'static str, Vec<Vec<u8>>),
-    Seed(crate::model::Snapshot, usize),
+    Seed(crate::model::Snapshot, Vec<crate::txn::SideRecord>, usize),
     Drop,
 }
 
@@ -36,7 +36,7 @@ impl Response {
     fn write(self, stream: &mut TcpStream) -> Result<()> {
         let (kind, records) = match self {
             Self::Records(kind, records) => (kind, records),
-            Self::Seed(_, _) => unreachable!("seed response is prepared before writing"),
+            Self::Seed(_, _, _) => unreachable!("seed response is prepared before writing"),
             Self::Drop => return Ok(()),
         };
         wire::start_reply(stream, kind, records.len())?;
@@ -62,7 +62,12 @@ impl Source {
         }
         let is_write = matches!(
             request,
-            Request::Commit(_) | Request::Ack(_) | Request::Fence(_)
+            Request::Commit(_)
+                | Request::Ack(_)
+                | Request::Fence(_)
+                | Request::Prepare { .. }
+                | Request::CommitTxn(_, _)
+                | Request::AbortTxn(_, _)
         );
         let result = self.execute(request);
         if is_write && matches!(result, Err(Error::Io(_))) {
@@ -124,7 +129,34 @@ impl Source {
                 if !(1..=seed::MAX_CHUNK_ROWS).contains(&chunk_rows) {
                     return Err(Error::Invalid("invalid v1 seed chunk size".into()));
                 }
-                Response::Seed(self.primary.snapshot().clone(), chunk_rows)
+                let side = self.primary.side_records()?;
+                Response::Seed(self.primary.snapshot().clone(), side, chunk_rows)
+            }
+            Request::Prepare { txid, operations } => Response::single(
+                "prepare",
+                types::encode_prepare(&self.primary.prepare(txid, operations)?),
+            ),
+            Request::CommitTxn(txid, digest) => Response::single(
+                "decision",
+                types::encode_decision(&self.primary.commit_prepared(&txid, digest)?)?,
+            ),
+            Request::AbortTxn(txid, digest) => Response::single(
+                "decision",
+                types::encode_decision(&self.primary.abort_prepared(&txid, digest)?)?,
+            ),
+            Request::SideWindow(after) => {
+                let records = self.primary.side_window(&after, crate::txn::MAX_SIDE_WINDOW)?;
+                let header = types::encode_side_window(&self.primary.side_head(), records.len());
+                let frames = std::iter::once(header)
+                    .chain(records.iter().map(crate::txn::SideRecord::encode))
+                    .collect();
+                Response::Records("side-window", frames)
+            }
+            Request::TxnStatus(txid) => {
+                let entry = self.primary.transaction(&txid).ok_or_else(|| {
+                    Error::Scope(format!("no transaction known as {txid}"))
+                })?;
+                Response::single("txn", types::encode_txn(entry))
             }
             Request::Fence(grant) => {
                 Response::single("handoff", self.primary.fence(grant)?.encode())
@@ -213,6 +245,24 @@ impl Replica {
                 }
                 Ok(Response::single("sync", result?.encode()))
             }
+            Request::SideWindow(after) => {
+                let records =
+                    self.standby
+                        .side_window(&after, crate::txn::MAX_SIDE_WINDOW)?;
+                let header =
+                    types::encode_side_window(&self.standby.side_head(), records.len());
+                let frames = std::iter::once(header)
+                    .chain(records.iter().map(crate::txn::SideRecord::encode))
+                    .collect();
+                Ok(Response::Records("side-window", frames))
+            }
+            Request::ReplicaSide(records) => {
+                let added = self.standby.receive_side(&records)?;
+                Ok(Response::single(
+                    "side-ack",
+                    types::encode_side_ack(added, &self.standby.side_head()),
+                ))
+            }
             _ => Err(Error::Invalid("request requires a primary endpoint".into())),
         }
     }
@@ -247,6 +297,8 @@ pub fn serve_standby(listener: TcpListener, standby: Standby) -> Result<()> {
                 | Request::StandbyStatus
                 | Request::ReplicaApply(_)
                 | Request::ReplicaSync { .. }
+                | Request::SideWindow(_)
+                | Request::ReplicaSide(_)
         ) {
             return Err(Error::Invalid("request requires a primary endpoint".into()));
         }
@@ -307,10 +359,13 @@ fn serve(
 fn handle(mut stream: TcpStream, dispatch: &impl Fn(Request) -> Result<Response>) -> Result<()> {
     wire::configure(&stream)?;
     match wire::read_request(&mut stream).and_then(dispatch) {
-        Ok(Response::Seed(snapshot, rows)) => match seed::encode(&snapshot, rows) {
+        Ok(Response::Seed(snapshot, side, rows)) => match seed::encode(&snapshot, rows, &side) {
             Ok((manifest, chunks)) => Response::Records(
                 "seed",
-                std::iter::once(manifest.encode()).chain(chunks).collect(),
+                std::iter::once(manifest.encode())
+                    .chain(chunks)
+                    .chain(side.iter().map(crate::txn::SideRecord::encode))
+                    .collect(),
             )
             .write(&mut stream),
             Err(error) => wire::send_error(&mut stream, &error),

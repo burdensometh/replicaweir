@@ -4,7 +4,7 @@ pub const MAX_FRAME: usize = 32 * 1024 * 1024;
 const SEED: u64 = 0xcbf29ce484222325;
 const PRIME: u64 = 0x100000001b3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Digest(pub u64);
 
 impl std::fmt::Display for Digest {

@@ -178,7 +178,8 @@ fn rejects_gaps_in_both_paths_and_divergent_or_backward_receipts() {
         main.record_ack(Ack {
             follower,
             durable: first.point,
-            applied: initial.clone()
+            applied: initial.clone(),
+            side: Default::default(),
         })
         .is_err()
     );
